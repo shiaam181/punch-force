@@ -1,0 +1,42 @@
+name: punch_force
+description: Separate Android/iOS QR scanner for the Punch Force attendance system (lerify.shop). Operator sign-in, camera scan, GPS, idempotent punch via lookup_qr / record_punch. No employee management, no admin, no CEO workspace — those stay on the website.
+publish_to: "none"
+version: 0.1.0+4
+
+environment:
+  sdk: ^3.5.0
+  flutter: ">=3.24.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  # Verified against the pub.dev API on 2026-11-13 (latest stable that day):
+  supabase_flutter: ^2.18.3 # Auth (session + refresh) + PostgREST RPCs; init uses publishableKey
+  mobile_scanner: ^7.5.0 # rear-camera QR scanning (BarcodeCapture / onDetect)
+  geolocator: ^14.1.2 # foreground GPS, single fix, high accuracy
+  permission_handler: ^13.0.2 # open app settings on permanently-denied permission
+  flutter_secure_storage: ^11.2.0 # platform-backed secure storage: session + pending punch key
+  uuid: ^4.6.0 # fresh idempotency UUID per logical punch
+  flutter_animated_login: ^1.0.1
+  audioplayers: ^6.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+  flutter_launcher_icons: ^0.14.3
+
+flutter_launcher_icons:
+  android: "ic_launcher"
+  ios: false
+  image_path: "assets/icon-512.png"
+  min_sdk_android: 21
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/punch-force-logo.png
+    - assets/icon-512.png
+    - assets/audio/beep.mp3
+    - assets/audio/INVALID.mp3

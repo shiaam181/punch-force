@@ -1,0 +1,8 @@
+name: lerify_scanner_logic_test
+description: Standalone pure-Dart test harness for lerify-scanner punch logic. Runs with the Dart SDK alone (no Flutter), importing the real app file by relative path so the tested code is the shipped code.
+publish_to: "none"
+version: 0.1.0+1
+environment:
+  sdk: ^3.5.0
+dev_dependencies:
+  test: ^1.25.0

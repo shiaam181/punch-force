@@ -1,0 +1,35 @@
+# Flutter & Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+app/build/
+app/.dart_tool/
+app/.flutter-plugins-dependencies
+app/.pub/
+app/pubspec.lock
+
+# IDE & Editor
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+*.swp
+.DS_Store
+
+# Android & Keystore
+*.jks
+*.keystore
+**/key.properties
+app/android/key.properties
+app/android/app/*.jks
+
+# Compressed Archives & Outputs
+*.zip
+app/*.zip
+app/lerify-scanner-*.zip
+app/punch-force-*.zip
+*.log

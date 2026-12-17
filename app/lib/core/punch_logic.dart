@@ -44,6 +44,10 @@ PunchType? punchTypeForState(String? state) {
   };
 }
 
+/// Returns true when `lookup_qr` indicates the employee has an unclosed
+/// clock-in from a previous shift (`missing_clock_out`).
+bool isMissedClockOutState(String? state) => state == 'missing_clock_out';
+
 /// GPS is requested only when the lookup policy is non-empty and not `off`.
 bool gpsRequiredForPolicy(String? gpsPolicy) {
   if (gpsPolicy == null) return false;

@@ -62,7 +62,8 @@ class ScannerApi {
   Future<bool> hasMissedPunchYesterday(String employeeId) async {
     try {
       final now = DateTime.now();
-      final startOfToday = DateTime(now.year, now.month, now.day).toIso8601String();
+      final startOfToday =
+          DateTime(now.year, now.month, now.day).toUtc().toIso8601String();
       try {
         final rows = await _client
             .from('attendance_events')

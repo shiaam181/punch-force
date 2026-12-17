@@ -17,6 +17,13 @@ void main() {
       expect(punchTypeForState(null), isNull);
       expect(punchTypeForState(''), isNull);
     });
+    test('isMissedClockOutState detects previous missing clock-out', () {
+      expect(isMissedClockOutState('missing_clock_out'), isTrue);
+      expect(isMissedClockOutState('not_clocked_in'), isFalse);
+      expect(isMissedClockOutState('clocked_out'), isFalse);
+      expect(isMissedClockOutState('clocked_in'), isFalse);
+      expect(isMissedClockOutState(null), isFalse);
+    });
   });
 
   group('gpsRequiredForPolicy — handoff §5', () {

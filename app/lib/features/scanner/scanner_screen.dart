@@ -179,12 +179,15 @@ class _ScannerScreenState extends State<ScannerScreen>
         _companyName = outcome.lookup.siteName!;
       }
 
-      // Check for missed punch yesterday when clocking in
+      // Check for missed punch-out on previous day when clocking in.
+      // Primary source is lookup_qr state ('missing_clock_out'), since
+      // operators cannot read attendance_events via ordinary SELECT.
       final actionType = punchTypeForState(outcome.lookup.state);
-      bool missedYesterday = false;
-      if (actionType == PunchType.clockIn) {
+      bool missedYesterday = isMissedClockOutState(outcome.lookup.state);
+      if (!missedYesterday && actionType == PunchType.clockIn) {
         try {
-          missedYesterday = await widget.punch.api.hasMissedPunchYesterday(outcome.lookup.employeeId);
+          missedYesterday = await widget.punch.api
+              .hasMissedPunchYesterday(outcome.lookup.employeeId);
         } catch (e) {
           debugPrint('Missed punch check failed gracefully: $e');
         }
@@ -199,11 +202,14 @@ class _ScannerScreenState extends State<ScannerScreen>
         _busy = false;
       });
 
-      _autoResetTimer = Timer(const Duration(milliseconds: 3200), () {
-        if (mounted) {
-          _scanAgain();
-        }
-      });
+      _autoResetTimer = Timer(
+        Duration(milliseconds: missedYesterday ? 4200 : 3200),
+        () {
+          if (mounted) {
+            _scanAgain();
+          }
+        },
+      );
     } on LocationUnavailable catch (e) {
       if (!mounted) return;
       _playInvalidSound();
@@ -357,12 +363,14 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   String _formatTime(DateTime dt) {
-    final h = dt.hour.toString().padLeft(2, '0');
-    final m = dt.minute.toString().padLeft(2, '0');
+    final local = dt.toLocal();
+    final h = local.hour.toString().padLeft(2, '0');
+    final m = local.minute.toString().padLeft(2, '0');
     return '$h:$m';
   }
 
   String _formatDate(DateTime dt) {
+    final local = dt.toLocal();
     const weekdays = [
       'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'
     ];
@@ -370,10 +378,10 @@ class _ScannerScreenState extends State<ScannerScreen>
       'January', 'February', 'March', 'April', 'May', 'June',
       'July', 'August', 'September', 'October', 'November', 'December'
     ];
-    final weekday = weekdays[dt.weekday - 1];
-    final day = dt.day;
-    final month = months[dt.month - 1];
-    final year = dt.year;
+    final weekday = weekdays[local.weekday - 1];
+    final day = local.day;
+    final month = months[local.month - 1];
+    final year = local.year;
     return '$weekday, $day $month $year';
   }
 
@@ -500,7 +508,7 @@ class _ScannerScreenState extends State<ScannerScreen>
                           style: TextStyle(color: Colors.grey.shade700),
                         ),
                         const Text(
-                          'Punch Force v0.1.0+3',
+                          'Punch Force v0.1.1+5',
                           style: TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ],
@@ -902,12 +910,14 @@ class _ScannerScreenState extends State<ScannerScreen>
                                                   size: 20,
                                                 ),
                                                 const SizedBox(width: 8),
-                                                Text(
-                                                  'Missed punch yesterday',
-                                                  style: TextStyle(
-                                                    color: Colors.amber.shade900,
-                                                    fontWeight: FontWeight.bold,
-                                                    fontSize: 13,
+                                                Flexible(
+                                                  child: Text(
+                                                    'Missed punch-out yesterday',
+                                                    style: TextStyle(
+                                                      color: Colors.amber.shade900,
+                                                      fontWeight: FontWeight.bold,
+                                                      fontSize: 13,
+                                                    ),
                                                   ),
                                                 ),
                                               ],

@@ -58,45 +58,59 @@ class ScannerApi {
 
   /// Checks if an employee's last recorded punch prior to today (before 00:00 today)
   /// was a clock_in without a matching clock_out.
-  /// Fails gracefully (returns false) if offline or table schema differs.
+  /// Note: ordinary operator accounts cannot SELECT `attendance_events`;
+  /// the primary source of truth is `lookup_qr`'s `missing_clock_out` state.
   Future<bool> hasMissedPunchYesterday(String employeeId) async {
     try {
       final now = DateTime.now();
       final startOfToday =
           DateTime(now.year, now.month, now.day).toUtc().toIso8601String();
-      try {
-        final rows = await _client
-            .from('attendance_events')
-            .select('event_type, occurred_at')
-            .eq('employee_id', employeeId)
-            .lt('occurred_at', startOfToday)
-            .order('occurred_at', ascending: false)
-            .limit(1);
+      final rows = await _client
+          .from('attendance_events')
+          .select('event_type, occurred_at')
+          .eq('employee_id', employeeId)
+          .lt('occurred_at', startOfToday)
+          .order('occurred_at', ascending: false)
+          .limit(1);
 
-        if (rows is List && rows.isNotEmpty) {
-          final lastEvent = rows.first as Map<String, dynamic>;
-          final type = (lastEvent['event_type'] ?? lastEvent['type'] ?? '').toString().toLowerCase();
-          return type.contains('in');
-        }
-      } catch (_) {
-        final rows = await _client
-            .from('punches')
-            .select('type, created_at')
-            .eq('employee_id', employeeId)
-            .lt('created_at', startOfToday)
-            .order('created_at', ascending: false)
-            .limit(1);
-
-        if (rows is List && rows.isNotEmpty) {
-          final lastEvent = rows.first as Map<String, dynamic>;
-          final type = (lastEvent['type'] ?? '').toString().toLowerCase();
-          return type.contains('in');
-        }
+      if (rows.isNotEmpty) {
+        final lastEvent = rows.first;
+        final type = (lastEvent['event_type'] ?? lastEvent['type'] ?? '')
+            .toString()
+            .toLowerCase();
+        return type.contains('in');
       }
       return false;
-    } catch (e) {
-      debugPrint('hasMissedPunchYesterday check error (handled gracefully): $e');
+    } catch (_) {
       return false;
+    }
+  }
+
+  /// Reads `gps_location_tagging` from `project_settings` for [projectId].
+  ///
+  /// * Returns `true` if the `gps_location_tagging` column does not exist yet
+  ///   (Postgres code `42703` or message mentioning `gps_location_tagging`).
+  /// * Returns [fallback] (default `true`) on transient errors/timeouts so
+  ///   callers can reuse a cached value when offline.
+  Future<bool> gpsLocationTaggingEnabled(
+    String projectId, {
+    bool fallback = true,
+  }) async {
+    try {
+      final row = await _client
+          .from('project_settings')
+          .select('gps_location_tagging')
+          .eq('project_id', projectId)
+          .maybeSingle()
+          .timeout(const Duration(seconds: 3));
+      return parseGpsLocationTagging(row);
+    } on PostgrestException catch (e) {
+      if (isMissingGpsTaggingColumnError(code: e.code, message: e.message)) {
+        return true;
+      }
+      return fallback;
+    } catch (_) {
+      return fallback;
     }
   }
 
@@ -129,11 +143,11 @@ class ScannerApi {
       raw = await _client.rpc('lookup_qr', params: {'_token': token});
     } on PostgrestException catch (e) {
       throw _asApiException(e);
-    } catch (e) {
-      throw ApiException('Lookup failed: $e');
+    } catch (_) {
+      throw const ApiException('Lookup failed. Check connection and retry.');
     }
     if (raw is! Map<String, dynamic>) {
-      throw ApiException('Unexpected lookup response: $raw');
+      throw const ApiException('Unexpected lookup response. Please try again.');
     }
     final businessError = LookupResult.lookupBusinessError(raw);
     if (businessError != null) {
@@ -142,7 +156,7 @@ class ScannerApi {
     final result = LookupResult.fromJson(raw);
     if (result == null) {
       // Malformed success: stop, do not guess a punch type.
-      throw ApiException('Malformed lookup response: $raw');
+      throw const ApiException('Unexpected lookup response. Please try again.');
     }
     return result;
   }
@@ -155,11 +169,10 @@ class ScannerApi {
     final dynamic raw;
     try {
       raw = await _client.rpc('record_punch', params: pending.toWireJson());
-      debugPrint('record_punch response: $raw');
     } on PostgrestException catch (e) {
-      debugPrint('record_punch PostgrestException: ${e.message}, code: ${e.code}, details: ${e.details}');
-      throw _asApiException(e);
-    } catch (e) {
+      debugPrint('record_punch failed with code: ${e.code}');
+      throw _asApiException(e, treatServerErrorsAsUncertain: true);
+    } catch (_) {
       // Delivery uncertain: the write may have landed. Caller retries
       // with the SAME pending punch.
       throw const ApiException(
@@ -193,19 +206,51 @@ class ScannerApi {
     return result;
   }
 
-  ApiException _asApiException(PostgrestException e) {
+  ApiException _asApiException(
+    PostgrestException e, {
+    bool treatServerErrorsAsUncertain = false,
+  }) {
     final message = e.message.toLowerCase();
+    final code = (e.code ?? '').trim();
+    if (message.contains('archived') || message.contains('billing')) {
+      return const ApiException(
+        'Project is archived or locked. Contact an administrator.',
+        isAuth: false,
+      );
+    }
     if (message.contains('not authorized') ||
-        e.code == '401' ||
-        e.code == '42501') {
-      return const ApiException('Not authorized. Please sign in again.',
-          isAuth: true);
+        message.contains('not_authorized') ||
+        code == '401' ||
+        code == '403' ||
+        code == '42501' ||
+        code == 'PGRST301') {
+      return const ApiException(
+        'Not authorized. Your session may have expired or scanner access changed.',
+        isAuth: true,
+      );
     }
     if (message.contains('bad type')) {
-      return const ApiException('The punch type was rejected.',
-          isAuth: false);
+      return const ApiException(
+        'The punch type was rejected.',
+        isAuth: false,
+      );
     }
-    return ApiException('Request failed: ${e.message}');
+    if (treatServerErrorsAsUncertain) {
+      final isTimeoutOrServer = code == '57014' ||
+          code.startsWith('5') ||
+          message.contains('timeout') ||
+          message.contains('timed out') ||
+          message.contains('connection') ||
+          message.contains('bad gateway') ||
+          message.contains('service unavailable');
+      if (isTimeoutOrServer) {
+        return const ApiException(
+          'Server response was interrupted. Retry the same punch to confirm.',
+          isUncertain: true,
+        );
+      }
+    }
+    return const ApiException('Request failed. Please try again.');
   }
 }
 

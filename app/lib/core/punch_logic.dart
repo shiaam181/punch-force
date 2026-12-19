@@ -48,11 +48,43 @@ PunchType? punchTypeForState(String? state) {
 /// clock-in from a previous shift (`missing_clock_out`).
 bool isMissedClockOutState(String? state) => state == 'missing_clock_out';
 
-/// GPS is requested only when the lookup policy is non-empty and not `off`.
+/// GPS is required (geofenced site) only when the lookup policy is non-empty
+/// and not `off`.
 bool gpsRequiredForPolicy(String? gpsPolicy) {
   if (gpsPolicy == null) return false;
   final p = gpsPolicy.trim().toLowerCase();
   return p.isNotEmpty && p != 'off';
+}
+
+/// Whether to fetch GPS coordinates for a punch.
+///
+/// * On geofenced sites ([gpsRequiredForPolicy] is true), GPS is always
+///   fetched regardless of [gpsLocationTagging].
+/// * On punch-anywhere sites (`gpsPolicy` is null, empty, or `off`), GPS is
+///   fetched best-effort when [gpsLocationTagging] is true (default), and
+///   skipped when [gpsLocationTagging] is false.
+bool shouldFetchGps({
+  required String? gpsPolicy,
+  required bool gpsLocationTagging,
+}) {
+  return gpsRequiredForPolicy(gpsPolicy) || gpsLocationTagging;
+}
+
+/// Parse `gps_location_tagging` from a `project_settings` row.
+/// Defaults to `true` when the row is null, missing the field, or non-bool.
+bool parseGpsLocationTagging(Map<String, dynamic>? row) {
+  final value = row?['gps_location_tagging'];
+  return value is bool ? value : true;
+}
+
+/// Returns true when a database error indicates the `gps_location_tagging`
+/// column does not exist yet (e.g., Postgres code `42703` or message
+/// mentioning `gps_location_tagging`).
+bool isMissingGpsTaggingColumnError({String? code, String? message}) {
+  final normalizedCode = (code ?? '').trim();
+  if (normalizedCode == '42703') return true;
+  final normalizedMessage = (message ?? '').toLowerCase();
+  return normalizedMessage.contains('gps_location_tagging');
 }
 
 /// A GPS fix is usable for a punch only when latitude/longitude are both
@@ -99,6 +131,7 @@ PunchError punchErrorFromCode(String? code) {
     'no_open_session' => PunchError.noOpenSession,
     'gps_required' => PunchError.gpsRequired,
     'outside_geofence' => PunchError.outsideGeofence,
+    'not_authorized' || 'not authorized' => PunchError.notAuthorized,
     'bad type' => PunchError.badType,
     _ => PunchError.unknown,
   };
@@ -109,18 +142,15 @@ PunchError punchErrorFromCode(String? code) {
 String punchErrorMessage(PunchError error, {double? distanceM}) {
   return switch (error) {
     PunchError.invalidQr =>
-      'This card is not valid, has been replaced, or is not for a project you can scan.',
+      'QR code not recognized or belongs to another project.',
     PunchError.inactiveEmployee =>
-      'This employee is inactive. Please ask an administrator.',
-    PunchError.alreadyClockedIn =>
-      'Already clocked in — there is an open session for this employee.',
-    PunchError.noOpenSession =>
-      'No open session to clock out from.',
-    PunchError.gpsRequired =>
-      'Location is required for this site. Turn location on and retry.',
+      'Employee is inactive and cannot be punched.',
+    PunchError.alreadyClockedIn => 'Employee is already clocked in.',
+    PunchError.noOpenSession => 'No open shift found to clock out.',
+    PunchError.gpsRequired => 'Location is required for this site.',
     PunchError.outsideGeofence => distanceM != null
-        ? 'Outside the assigned site (about ${distanceM.round()} m away). Please retry at the site.'
-        : 'Outside the assigned site. Please retry at the site.',
+        ? 'Outside the allowed site area (${distanceM.round()} m away).'
+        : 'Outside the allowed site area.',
     PunchError.notAuthorized =>
       'Not authorized. Please sign in again.',
     PunchError.badType => 'The punch type was rejected. Please try again.',
@@ -136,6 +166,7 @@ class LookupResult {
     required this.employeeCode,
     required this.fullName,
     required this.state,
+    this.projectId,
     this.department,
     this.designation,
     this.siteName,
@@ -146,6 +177,7 @@ class LookupResult {
   final String employeeCode;
   final String fullName;
   final String state;
+  final String? projectId;
   final String? department;
   final String? designation;
   final String? siteName;
@@ -175,10 +207,11 @@ class LookupResult {
       employeeCode: employeeCode,
       fullName: fullName,
       state: state,
-      department: json['department'] as String?,
-      designation: json['designation'] as String?,
-      siteName: json['site_name'] as String?,
-      gpsPolicy: json['gps_policy'] as String?,
+      projectId: json['project_id'] is String ? json['project_id'] as String : null,
+      department: json['department'] is String ? json['department'] as String : null,
+      designation: json['designation'] is String ? json['designation'] as String : null,
+      siteName: json['site_name'] is String ? json['site_name'] as String : null,
+      gpsPolicy: json['gps_policy'] is String ? json['gps_policy'] as String : null,
     );
   }
 
@@ -230,9 +263,9 @@ class PunchResult {
       eventId: eventId,
       occurredAt: parsed,
       duplicate: json['duplicate'] == true,
-      fullName: json['full_name'] as String?,
-      flagged: json['flagged'] as bool?,
-      inside: json['inside'] as bool?,
+      fullName: json['full_name'] is String ? json['full_name'] as String : null,
+      flagged: json['flagged'] is bool ? json['flagged'] as bool : null,
+      inside: json['inside'] is bool ? json['inside'] as bool : null,
       distanceM: distance is num ? distance.toDouble() : null,
     );
   }
@@ -265,10 +298,10 @@ class PendingPunch {
   final double? lng;
   final double? acc;
 
-  /// Wire payload for `record_punch`. `_override` is omitted on purpose:
-  /// it exists in the deployed function but has no effect.
-  /// No client timestamp, employee id, actor id, project id, source,
-  /// site id or success flag is sent — the backend derives them.
+  /// Wire payload for `record_punch(_token, _type, _lat, _lng, _acc, _idem, _override)`.
+  /// `_override` is always `false`. No client timestamp, employee id, actor
+  /// id, project id, source, site id, device name or success flag is sent —
+  /// the backend derives them (`recorded_by = auth.uid()`).
   Map<String, dynamic> toWireJson() => {
         '_token': token,
         '_type': type.wire,
@@ -276,5 +309,6 @@ class PendingPunch {
         '_lng': lng,
         '_acc': acc,
         '_idem': idempotencyKey,
+        '_override': false,
       };
 }

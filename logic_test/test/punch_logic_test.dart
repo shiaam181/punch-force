@@ -37,6 +37,41 @@ void main() {
       expect(gpsRequiredForPolicy(''), isFalse);
       expect(gpsRequiredForPolicy(null), isFalse);
     });
+    test('shouldFetchGps respects gps_location_tagging on punch-anywhere sites', () {
+      expect(
+        shouldFetchGps(gpsPolicy: 'off', gpsLocationTagging: true),
+        isTrue,
+      );
+      expect(
+        shouldFetchGps(gpsPolicy: null, gpsLocationTagging: true),
+        isTrue,
+      );
+      expect(
+        shouldFetchGps(gpsPolicy: 'off', gpsLocationTagging: false),
+        isFalse,
+      );
+      expect(
+        shouldFetchGps(gpsPolicy: '', gpsLocationTagging: false),
+        isFalse,
+      );
+      // Geofenced sites always fetch GPS even when tagging is false.
+      expect(
+        shouldFetchGps(gpsPolicy: 'reject', gpsLocationTagging: false),
+        isTrue,
+      );
+      expect(
+        shouldFetchGps(gpsPolicy: 'flag', gpsLocationTagging: false),
+        isTrue,
+      );
+    });
+    test('parseGpsLocationTagging defaults to true', () {
+      expect(parseGpsLocationTagging(null), isTrue);
+      expect(parseGpsLocationTagging({}), isTrue);
+      expect(parseGpsLocationTagging({'gps_location_tagging': null}), isTrue);
+      expect(parseGpsLocationTagging({'gps_location_tagging': 'false'}), isTrue);
+      expect(parseGpsLocationTagging({'gps_location_tagging': true}), isTrue);
+      expect(parseGpsLocationTagging({'gps_location_tagging': false}), isFalse);
+    });
   });
 
   group('validCoordinates — handoff §5', () {
@@ -113,6 +148,24 @@ void main() {
       expect(LookupResult.fromJson({'ok': true, 'state': 'clocked_in'}),
           isNull);
     });
+    test('non-string optional fields do not throw', () {
+      final r = LookupResult.fromJson({
+        'ok': true,
+        'employee_id': 'e1',
+        'employee_code': 'EMP-1',
+        'full_name': 'Asha',
+        'state': 'not_clocked_in',
+        'department': 123,
+        'designation': true,
+        'site_name': ['HQ'],
+        'gps_policy': 1,
+      });
+      expect(r, isNotNull);
+      expect(r!.department, isNull);
+      expect(r.designation, isNull);
+      expect(r.siteName, isNull);
+      expect(r.gpsPolicy, isNull);
+    });
   });
 
   group('PunchResult.fromJson — duplicate has fewer fields', () {
@@ -163,10 +216,57 @@ void main() {
         contains('312'),
       );
     });
+    test('isMissingGpsTaggingColumnError detects 42703 and column name', () {
+      expect(isMissingGpsTaggingColumnError(code: '42703'), isTrue);
+      expect(
+        isMissingGpsTaggingColumnError(
+          message: 'column project_settings.gps_location_tagging does not exist',
+        ),
+        isTrue,
+      );
+      expect(
+        isMissingGpsTaggingColumnError(
+          code: '42501',
+          message: 'permission denied',
+        ),
+        isFalse,
+      );
+    });
+    test('RPC error messages match expected user-facing copy', () {
+      expect(
+        punchErrorMessage(PunchError.invalidQr),
+        'QR code not recognized or belongs to another project.',
+      );
+      expect(
+        punchErrorMessage(PunchError.inactiveEmployee),
+        'Employee is inactive and cannot be punched.',
+      );
+      expect(
+        punchErrorMessage(PunchError.alreadyClockedIn),
+        'Employee is already clocked in.',
+      );
+      expect(
+        punchErrorMessage(PunchError.noOpenSession),
+        'No open shift found to clock out.',
+      );
+      expect(
+        punchErrorMessage(PunchError.gpsRequired),
+        'Location is required for this site.',
+      );
+      expect(
+        punchErrorMessage(PunchError.outsideGeofence),
+        'Outside the allowed site area.',
+      );
+      expect(
+        punchErrorMessage(PunchError.outsideGeofence, distanceM: 312),
+        'Outside the allowed site area (312 m away).',
+      );
+      expect(punchErrorFromCode('not_authorized'), PunchError.notAuthorized);
+    });
   });
 
-  group('PendingPunch wire payload — handoff §6', () {
-    test('exact keys, no client timestamp / employee / project / override', () {
+  group('PendingPunch wire payload — record_punch signature', () {
+    test('exact keys including _override: false, no client timestamp', () {
       final p = PendingPunch(
         token: 'EMP1:abc',
         type: PunchType.clockIn,
@@ -177,9 +277,9 @@ void main() {
       );
       final wire = p.toWireJson();
       expect(wire.keys.toSet(),
-          {'_token', '_type', '_lat', '_lng', '_acc', '_idem'});
+          {'_token', '_type', '_lat', '_lng', '_acc', '_idem', '_override'});
       expect(wire['_type'], 'clock_in');
-      expect(wire.containsKey('_override'), isFalse);
+      expect(wire['_override'], isFalse);
       expect(wire.containsKey('_timestamp'), isFalse);
     });
     test('null GPS is a legitimate transport value', () {
@@ -193,6 +293,7 @@ void main() {
       );
       expect(p.toWireJson()['_lat'], isNull);
       expect(p.toWireJson()['_type'], 'clock_out');
+      expect(p.toWireJson()['_override'], isFalse);
     });
   });
 }

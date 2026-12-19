@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:geolocator/geolocator.dart';
 
+import '../../core/punch_logic.dart';
+
 /// Foreground-only GPS for a punch, matching the website's acquisition
 /// settings in the handoff: high accuracy, 15-second timeout, maximum
 /// accepted cached age 30 seconds.
@@ -22,7 +24,7 @@ class LocationService {
   /// (GPS off / denied / timed out). Throws [LocationUnavailable] only
   /// for a permission state the UI should explain; a timeout also
   /// returns null so the caller can offer Retry.
-  Future<Position?> currentFix() async {
+  Future<Position?> currentFix({Duration? timeLimit}) async {
     final serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) return null;
 
@@ -39,13 +41,13 @@ class LocationService {
 
     try {
       final position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
+        locationSettings: LocationSettings(
           accuracy: LocationAccuracy.best,
-          timeLimit: timeout,
+          timeLimit: timeLimit ?? timeout,
         ),
       );
       // Reject a stale cached fix (older than 30 s).
-      if (DateTime.now().difference(position.timestamp) > maxCachedAge) {
+      if (gpsFixIsStale(position.timestamp, DateTime.now().toUtc())) {
         return null;
       }
       return position;

@@ -14,10 +14,16 @@ import 'scanner_api.dart';
 
 /// Camera scanner + attendance result with audio feedback & professional error cards.
 class ScannerScreen extends StatefulWidget {
-  const ScannerScreen({super.key, required this.auth, required this.punch});
+  const ScannerScreen({
+    super.key,
+    required this.auth,
+    required this.punch,
+    this.operatorProjectIds = const <String>{},
+  });
 
   final AuthService auth;
   final PunchService punch;
+  final Set<String> operatorProjectIds;
 
   @override
   State<ScannerScreen> createState() => _ScannerScreenState();
@@ -39,6 +45,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   LookupResult? _lookup;
   bool _uncertain = false;
   bool _missedPunchYesterday = false;
+  bool _showOpenSettings = false;
 
   Timer? _clockTimer;
   Timer? _autoResetTimer;
@@ -49,12 +56,23 @@ class _ScannerScreenState extends State<ScannerScreen>
   @override
   void initState() {
     super.initState();
+    widget.punch.setActiveProjectIds(widget.operatorProjectIds);
+    unawaited(widget.punch.prefetchGpsLocationTagging());
     WidgetsBinding.instance.addObserver(this);
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) {
         setState(() => _now = DateTime.now());
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant ScannerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.operatorProjectIds != widget.operatorProjectIds) {
+      widget.punch.setActiveProjectIds(widget.operatorProjectIds);
+      unawaited(widget.punch.prefetchGpsLocationTagging());
+    }
   }
 
   @override
@@ -70,9 +88,25 @@ class _ScannerScreenState extends State<ScannerScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
-      _controller.stop();
+      unawaited(_safeStopCamera());
     } else if (state == AppLifecycleState.resumed && !_paused) {
-      _controller.start();
+      unawaited(_safeStartCamera());
+    }
+  }
+
+  Future<void> _safeStartCamera() async {
+    try {
+      await _controller.start();
+    } catch (_) {
+      // Camera may be unavailable (permission denied or tearing down).
+    }
+  }
+
+  Future<void> _safeStopCamera() async {
+    try {
+      await _controller.stop();
+    } catch (_) {
+      // Ignore stop errors while paused/disposing.
     }
   }
 
@@ -136,11 +170,33 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   String _errorHeaderTitle(dynamic error) {
-    if (error is LookupFailure && error.error == PunchError.invalidQr) {
-      return 'Invalid Card';
+    if (error is LookupFailure) {
+      return switch (error.error) {
+        PunchError.invalidQr => 'Invalid Card',
+        PunchError.inactiveEmployee => 'Inactive Employee',
+        PunchError.notAuthorized => 'Session Expired',
+        _ => 'Card Error',
+      };
+    }
+    if (error is PunchFailure) {
+      return switch (error.error) {
+        PunchError.outsideGeofence => 'Outside Site',
+        PunchError.gpsRequired => 'Location Required',
+        PunchError.alreadyClockedIn => 'Already Clocked In',
+        PunchError.noOpenSession => 'No Open Session',
+        PunchError.inactiveEmployee => 'Inactive Employee',
+        PunchError.invalidQr => 'Invalid Card',
+        PunchError.notAuthorized => 'Session Expired',
+        _ => 'Punch Error',
+      };
     }
     if (error is LocationUnavailable) {
       return 'Location Required';
+    }
+    if (error is ApiException) {
+      if (error.isAuth) return 'Session Expired';
+      if (error.isUncertain) return 'Network Warning';
+      return 'Connection Error';
     }
     final str = error.toString().toLowerCase();
     if (str.contains('socketexception') ||
@@ -149,7 +205,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         str.contains('connection')) {
       return 'Connection Error';
     }
-    return 'Invalid Card';
+    return 'Scan Error';
   }
 
   Future<void> _onDetect(BarcodeCapture capture) async {
@@ -166,8 +222,10 @@ class _ScannerScreenState extends State<ScannerScreen>
       _error = null;
       _errorTitle = null;
       _result = null;
+      _lookup = null;
       _uncertain = false;
       _missedPunchYesterday = false;
+      _showOpenSettings = false;
     });
 
     try {
@@ -179,19 +237,9 @@ class _ScannerScreenState extends State<ScannerScreen>
         _companyName = outcome.lookup.siteName!;
       }
 
-      // Check for missed punch-out on previous day when clocking in.
       // Primary source is lookup_qr state ('missing_clock_out'), since
       // operators cannot read attendance_events via ordinary SELECT.
-      final actionType = punchTypeForState(outcome.lookup.state);
-      bool missedYesterday = isMissedClockOutState(outcome.lookup.state);
-      if (!missedYesterday && actionType == PunchType.clockIn) {
-        try {
-          missedYesterday = await widget.punch.api
-              .hasMissedPunchYesterday(outcome.lookup.employeeId);
-        } catch (e) {
-          debugPrint('Missed punch check failed gracefully: $e');
-        }
-      }
+      final missedYesterday = isMissedClockOutState(outcome.lookup.state);
 
       _playBeepSound();
 
@@ -216,6 +264,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       setState(() {
         _errorTitle = _errorHeaderTitle(e);
         _error = _cleanErrorMessage(e);
+        _showOpenSettings = e.permanentlyDenied;
         _busy = false;
       });
       _scheduleAutoResetOnError(4500);
@@ -293,27 +342,39 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   Future<void> _retryUncertain() async {
+    if (_busy) return;
     setState(() {
       _busy = true;
+      _status = 'Retrying same punch…';
       _error = null;
       _errorTitle = null;
     });
     try {
-      final result = await widget.punch.retryPending();
+      final outcome = await widget.punch.retryPending();
       if (!mounted) return;
+      if (outcome.lookup.siteName != null && outcome.lookup.siteName!.isNotEmpty) {
+        _companyName = outcome.lookup.siteName!;
+      }
+      final missedYesterday = isMissedClockOutState(outcome.lookup.state);
       _playBeepSound();
       setState(() {
-        _result = result;
+        _lookup = outcome.lookup;
+        _result = outcome.result;
+        _missedPunchYesterday = missedYesterday;
         _uncertain = false;
         _busy = false;
       });
-      _autoResetTimer = Timer(const Duration(milliseconds: 3200), () {
-        if (mounted) _scanAgain();
-      });
+      _autoResetTimer = Timer(
+        Duration(milliseconds: missedYesterday ? 4200 : 3200),
+        () {
+          if (mounted) _scanAgain();
+        },
+      );
     } on UncertainPunch catch (e) {
       if (!mounted) return;
       _playInvalidSound();
       setState(() {
+        _uncertain = true;
         _errorTitle = 'Network Warning';
         _error = e.message;
         _busy = false;
@@ -328,10 +389,36 @@ class _ScannerScreenState extends State<ScannerScreen>
         _busy = false;
       });
       _scheduleAutoResetOnError(4000);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      _playInvalidSound();
+      if (e.isAuth) {
+        final ok = await widget.auth.refreshSession();
+        if (!mounted) return;
+        if (!ok) {
+          await widget.auth.signOut();
+          return;
+        }
+        setState(() {
+          _uncertain = true;
+          _errorTitle = 'Session Refreshed';
+          _error = 'Tap Retry Same Punch to finish recording.';
+          _busy = false;
+        });
+        return;
+      }
+      setState(() {
+        _uncertain = false;
+        _errorTitle = _errorHeaderTitle(e);
+        _error = _cleanErrorMessage(e);
+        _busy = false;
+      });
+      _scheduleAutoResetOnError(3500);
     } catch (e) {
       if (!mounted) return;
       _playInvalidSound();
       setState(() {
+        _uncertain = false;
         _errorTitle = 'Retry Failed';
         _error = _cleanErrorMessage(e);
         _busy = false;
@@ -340,7 +427,14 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
+  Future<void> _discardUncertainAndScanAgain() async {
+    await widget.punch.clearPending();
+    if (!mounted) return;
+    _scanAgain();
+  }
+
   void _scanAgain() {
+    if (_busy) return;
     _autoResetTimer?.cancel();
     if (!mounted) return;
     setState(() {
@@ -352,13 +446,27 @@ class _ScannerScreenState extends State<ScannerScreen>
       _lookup = null;
       _uncertain = false;
       _missedPunchYesterday = false;
+      _showOpenSettings = false;
     });
-    _controller.start();
+    unawaited(_safeStartCamera());
   }
 
   Future<void> _signOut() async {
     _autoResetTimer?.cancel();
-    await _controller.stop();
+    if (mounted) {
+      setState(() {
+        _lookup = null;
+        _result = null;
+        _error = null;
+        _errorTitle = null;
+        _uncertain = false;
+        _missedPunchYesterday = false;
+        _showOpenSettings = false;
+        _companyName = 'Punch Force';
+      });
+    }
+    await _safeStopCamera();
+    await widget.punch.clearSessionCache();
     await widget.auth.signOut();
   }
 
@@ -508,7 +616,7 @@ class _ScannerScreenState extends State<ScannerScreen>
                           style: TextStyle(color: Colors.grey.shade700),
                         ),
                         const Text(
-                          'Punch Force v0.1.1+5',
+                          'Punch Force v0.1.2+6',
                           style: TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ],
@@ -924,6 +1032,30 @@ class _ScannerScreenState extends State<ScannerScreen>
                                             ),
                                           ),
                                         ],
+                                        if (_result!.duplicate) ...[
+                                          const SizedBox(height: 8),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 4,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.teal.shade50,
+                                              borderRadius: BorderRadius.circular(12),
+                                              border: Border.all(
+                                                color: Colors.teal.shade200,
+                                              ),
+                                            ),
+                                            child: Text(
+                                              'Already recorded',
+                                              style: TextStyle(
+                                                color: Colors.teal.shade900,
+                                                fontWeight: FontWeight.w600,
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                         const SizedBox(height: 12),
                                         Text(
                                           'ID: ${_lookup!.employeeCode}',
@@ -935,7 +1067,10 @@ class _ScannerScreenState extends State<ScannerScreen>
                                         ),
                                         const SizedBox(height: 4),
                                         Text(
-                                          _companyName,
+                                          (_lookup!.siteName != null &&
+                                                  _lookup!.siteName!.isNotEmpty)
+                                              ? _lookup!.siteName!
+                                              : 'Punch Force',
                                           style: TextStyle(
                                             fontSize: 13,
                                             color: Colors.grey.shade600,
@@ -989,38 +1124,73 @@ class _ScannerScreenState extends State<ScannerScreen>
                                     ),
                                   ),
 
-                                  // Body: Warning Icon + Clean Friendly Error Message
+                                  // Body: Warning Icon + Clean Friendly Error Message + Recovery Actions
                                   Padding(
                                     padding: const EdgeInsets.symmetric(
                                       vertical: 24,
                                       horizontal: 20,
                                     ),
-                                    child: Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        Container(
-                                          padding: const EdgeInsets.all(12),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFFFF5252).withValues(alpha: 0.15),
-                                            shape: BoxShape.circle,
-                                          ),
-                                          child: const Icon(
-                                            Icons.warning_amber_rounded,
-                                            color: Color(0xFFFF5252),
-                                            size: 40,
-                                          ),
+                                        Row(
+                                          mainAxisAlignment: MainAxisAlignment.center,
+                                          children: [
+                                            Container(
+                                              padding: const EdgeInsets.all(12),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFFFF5252).withValues(alpha: 0.15),
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: const Icon(
+                                                Icons.warning_amber_rounded,
+                                                color: Color(0xFFFF5252),
+                                                size: 40,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 16),
+                                            Flexible(
+                                              child: Text(
+                                                _error!,
+                                                style: const TextStyle(
+                                                  fontSize: 18,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Color(0xFF2C1014),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
                                         ),
-                                        const SizedBox(width: 16),
-                                        Flexible(
-                                          child: Text(
-                                            _error!,
-                                            style: const TextStyle(
-                                              fontSize: 18,
-                                              fontWeight: FontWeight.bold,
-                                              color: Color(0xFF2C1014),
+                                        if (_uncertain) ...[
+                                          const SizedBox(height: 20),
+                                          SizedBox(
+                                            width: double.infinity,
+                                            height: 44,
+                                            child: FilledButton.icon(
+                                              onPressed: _retryUncertain,
+                                              icon: const Icon(Icons.refresh_rounded),
+                                              label: const Text('Retry Same Punch'),
+                                              style: FilledButton.styleFrom(
+                                                backgroundColor: Colors.teal.shade700,
+                                              ),
                                             ),
                                           ),
-                                        ),
+                                          const SizedBox(height: 8),
+                                          TextButton(
+                                            onPressed: _discardUncertainAndScanAgain,
+                                            child: const Text('Cancel & Scan Again'),
+                                          ),
+                                        ] else if (_showOpenSettings) ...[
+                                          const SizedBox(height: 16),
+                                          FilledButton.icon(
+                                            onPressed: () => openAppSettings(),
+                                            icon: const Icon(Icons.settings_rounded),
+                                            label: const Text('Open Settings'),
+                                            style: FilledButton.styleFrom(
+                                              backgroundColor: Colors.teal.shade700,
+                                            ),
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),

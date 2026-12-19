@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -22,6 +24,10 @@ import 'features/auth/login_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final config = AppConfig.fromEnvironment();
+  if (!config.isConfigured) {
+    runApp(const _UnconfiguredApp());
+    return;
+  }
   final pendingStore = PendingPunchStore();
   await Supabase.initialize(
     url: config.apiUrl,
@@ -39,6 +45,24 @@ Future<void> main() async {
     pendingStore: pendingStore,
   );
   runApp(LerifyScannerApp(auth: auth, punch: punch, config: config));
+}
+
+class _UnconfiguredApp extends StatelessWidget {
+  const _UnconfiguredApp();
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Punch Force',
+      theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
+      home: const BufferingScreen(
+        title: 'Configuration Required',
+        message: 'Scanner is not configured yet.\n'
+            'The project owner needs to supply the API URL and '
+            'publishable key at build time.',
+      ),
+    );
+  }
 }
 
 class LerifyScannerApp extends StatelessWidget {
@@ -79,21 +103,41 @@ class _Gate extends StatefulWidget {
 
 class _GateState extends State<_Gate> {
   Future<Set<String>>? _access;
+  StreamSubscription<AuthState>? _authSub;
+  String? _currentUserId;
 
   @override
   void initState() {
     super.initState();
-    if (widget.auth.isSignedIn) {
+    _currentUserId = widget.auth.currentUser?.id;
+    if (_currentUserId != null) {
       _access = widget.auth.loadOperatorProjects();
     }
-    widget.auth.authStateChanges.listen((state) {
+    _authSub = widget.auth.authStateChanges.listen((state) {
       if (!mounted) return;
+      final nextUserId = state.session?.user.id;
+      if (nextUserId == _currentUserId) {
+        // Ignore tokenRefreshed / userUpdated for the same user so we do not
+        // tear down the live camera mid-shift.
+        return;
+      }
+      if (_currentUserId != null && nextUserId != _currentUserId) {
+        // Clear cached project settings and pending punch on sign-out or switch.
+        unawaited(widget.punch.clearSessionCache());
+      }
       setState(() {
-        _access = widget.auth.isSignedIn
+        _currentUserId = nextUserId;
+        _access = nextUserId != null
             ? widget.auth.loadOperatorProjects()
             : null;
       });
     });
+  }
+
+  @override
+  void dispose() {
+    _authSub?.cancel();
+    super.dispose();
   }
 
   @override
@@ -141,7 +185,11 @@ class _GateState extends State<_Gate> {
             onSignOut: () => widget.auth.signOut(),
           );
         }
-        return ScannerScreen(auth: widget.auth, punch: widget.punch);
+        return ScannerScreen(
+          auth: widget.auth,
+          punch: widget.punch,
+          operatorProjectIds: operatorProjects,
+        );
       },
     );
   }

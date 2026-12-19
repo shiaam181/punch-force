@@ -54,8 +54,42 @@ class PunchService {
   final PendingPunchStore _pendingStore;
   final Uuid _uuid;
 
+  static const Duration bestEffortGpsTimeout = Duration(seconds: 5);
+
   bool _inFlight = false;
   bool get isBusy => _inFlight;
+
+  Set<String> _activeProjectIds = const <String>{};
+  final Map<String, bool> _gpsTaggingCache = <String, bool>{};
+
+  /// Sets the operator's active project IDs (used to resolve `project_settings`
+  /// when `lookup_qr` does not include `project_id`), pruning cached settings
+  /// for projects no longer active.
+  void setActiveProjectIds(Set<String> projectIds) {
+    _activeProjectIds = Set<String>.unmodifiable(projectIds);
+    _gpsTaggingCache.removeWhere((id, _) => !_activeProjectIds.contains(id));
+  }
+
+  /// Prefetches and caches `gps_location_tagging` from `project_settings`
+  /// for the active project(s). Never throws or blocks login.
+  Future<void> prefetchGpsLocationTagging() async {
+    final ids = List<String>.from(_activeProjectIds);
+    for (final projectId in ids) {
+      await _resolveGpsLocationTagging(projectId);
+    }
+  }
+
+  Future<bool> _resolveGpsLocationTagging(String projectId) async {
+    final fallback = _gpsTaggingCache[projectId] ?? true;
+    final enabled = await _api.gpsLocationTaggingEnabled(
+      projectId,
+      fallback: fallback,
+    );
+    if (_activeProjectIds.contains(projectId) || _activeProjectIds.isEmpty) {
+      _gpsTaggingCache[projectId] = enabled;
+    }
+    return enabled;
+  }
 
   /// Full scan flow for one accepted QR token. Returns the lookup +
   /// punch result on success. Throws [LookupFailure] / [PunchFailure]
@@ -81,26 +115,69 @@ class PunchService {
         );
       }
 
-      // GPS only when the policy requires it.
+      // Geofenced sites always fetch GPS (enforced by server).
+      // Punch-anywhere sites read `gps_location_tagging` (default true) from
+      // `project_settings` for the active `project_id`:
+      //   * true  -> best-effort GPS (never blocks the punch on failure/denial)
+      //   * false -> skip fetching GPS coordinates
+      final geofenceRequired = gpsRequiredForPolicy(lookup.gpsPolicy);
+      final String? resolvedProjectId =
+          (lookup.projectId != null && lookup.projectId!.isNotEmpty)
+              ? lookup.projectId
+              : (_activeProjectIds.length == 1
+                  ? _activeProjectIds.first
+                  : null);
+      final gpsLocationTagging = geofenceRequired
+          ? true
+          : (resolvedProjectId != null
+              ? await _resolveGpsLocationTagging(resolvedProjectId)
+              : true);
+
       double? lat;
       double? lng;
       double? acc;
-      if (gpsRequiredForPolicy(lookup.gpsPolicy)) {
-        final fix = await _location.currentFix();
-        if (fix != null) {
-          lat = fix.latitude;
-          lng = fix.longitude;
-          acc = fix.accuracy;
-        }
-        debugPrint(
-          'GPS Fix: lat=$lat, lng=$lng, acc=$acc, site=${lookup.siteName}, policy=${lookup.gpsPolicy}',
-        );
-        // fix == null → send nulls; the server decides (gps_required
-        // when site coordinates are configured, accepted otherwise).
-        // Never substitute (0, 0) or a site coordinate.
-        if (!validCoordinates(lat, lng, acc)) {
-          throw const ApiException(
-            'Location reading was invalid. Please try again.',
+      if (shouldFetchGps(
+        gpsPolicy: lookup.gpsPolicy,
+        gpsLocationTagging: gpsLocationTagging,
+      )) {
+        if (geofenceRequired) {
+          final fix = await _location.currentFix();
+          if (fix != null) {
+            lat = fix.latitude;
+            lng = fix.longitude;
+            acc = fix.accuracy;
+          }
+          debugPrint(
+            'GPS acquired: hasFix=${fix != null}, policy=${lookup.gpsPolicy}',
+          );
+          // fix == null → send nulls; the server decides (gps_required
+          // when site coordinates are configured, accepted otherwise).
+          // Never substitute (0, 0) or a site coordinate.
+          if (!validCoordinates(lat, lng, acc)) {
+            throw const ApiException(
+              'Location reading was invalid. Please try again.',
+            );
+          }
+        } else {
+          // Best-effort GPS tagging on punch-anywhere site: never block the
+          // punch if GPS fails, times out, or permission is denied.
+          try {
+            final fix = await _location.currentFix(
+              timeLimit: bestEffortGpsTimeout,
+            );
+            if (fix != null &&
+                validCoordinates(fix.latitude, fix.longitude, fix.accuracy)) {
+              lat = fix.latitude;
+              lng = fix.longitude;
+              acc = fix.accuracy;
+            }
+          } catch (_) {
+            lat = null;
+            lng = null;
+            acc = null;
+          }
+          debugPrint(
+            'Best-effort GPS tag: hasFix=${lat != null}, tagging=$gpsLocationTagging',
           );
         }
       }
@@ -121,6 +198,14 @@ class PunchService {
         'lat': pending.lat,
         'lng': pending.lng,
         'acc': pending.acc,
+        // Display-only fields (never sent on the wire) so a same-key retry
+        // can show the right employee name/ID/direction even on a minimal
+        // duplicate:true response.
+        'employee_id': lookup.employeeId,
+        'employee_code': lookup.employeeCode,
+        'full_name': lookup.fullName,
+        'state': lookup.state,
+        'site_name': lookup.siteName,
       }));
 
       final result = await _submitWithUncertainHandling(pending);
@@ -131,29 +216,106 @@ class PunchService {
     }
   }
 
-  /// Retry the stored uncertain punch with the SAME uuid/token/type/
-  /// payload. Returns the result; a duplicate success returns the
-  /// original event. Throws [UncertainPunch] again if delivery is still
-  /// uncertain, or [PunchFailure] for a definitive business failure.
-  Future<PunchResult> retryPending() async {
-    final stored = await _pendingStore.read();
-    if (stored == null) {
-      throw const ApiException('No pending punch to retry.');
-    }
-    final map = jsonDecode(stored) as Map<String, dynamic>;
-    final pending = PendingPunch(
-      token: map['token'] as String,
-      type: (map['type'] as String) == 'clock_out'
-          ? PunchType.clockOut
-          : PunchType.clockIn,
-      idempotencyKey: map['idem'] as String,
-      lat: (map['lat'] as num?)?.toDouble(),
-      lng: (map['lng'] as num?)?.toDouble(),
-      acc: (map['acc'] as num?)?.toDouble(),
-    );
-    final result = await _submitWithUncertainHandling(pending);
+  /// Discard any stored pending uncertain punch (e.g., on explicit cancel).
+  Future<void> clearPending() => _pendingStore.clear();
+
+  /// Clears cached project settings, active project IDs, and any pending
+  /// uncertain punch on sign-out or account change.
+  Future<void> clearSessionCache() async {
+    _activeProjectIds = const <String>{};
+    _gpsTaggingCache.clear();
     await _pendingStore.clear();
-    return result;
+  }
+
+  /// Retry the stored uncertain punch with the SAME uuid/token/type/
+  /// payload. Returns the lookup display info + result; a duplicate success
+  /// returns the original event. Throws [UncertainPunch] again if delivery
+  /// is still uncertain, or [PunchFailure] for a definitive business failure.
+  Future<PunchOutcome> retryPending() async {
+    if (_inFlight) {
+      throw const ApiException('A punch is already in progress.');
+    }
+    _inFlight = true;
+    try {
+      final stored = await _pendingStore.read();
+      if (stored == null) {
+        throw const ApiException('No pending punch to retry.');
+      }
+      final PendingPunch pending;
+      final LookupResult lookup;
+      try {
+        final decoded = jsonDecode(stored);
+        if (decoded is! Map<String, dynamic>) {
+          throw const FormatException('Pending punch is not an object.');
+        }
+        final token = decoded['token'];
+        final typeWire = decoded['type'];
+        final idem = decoded['idem'];
+        if (token is! String ||
+            token.isEmpty ||
+            (typeWire != 'clock_in' && typeWire != 'clock_out') ||
+            idem is! String ||
+            idem.isEmpty) {
+          throw const FormatException('Pending punch is missing fields.');
+        }
+        final lat = (decoded['lat'] as num?)?.toDouble();
+        final lng = (decoded['lng'] as num?)?.toDouble();
+        final acc = (decoded['acc'] as num?)?.toDouble();
+        if (!validCoordinates(lat, lng, acc)) {
+          throw const FormatException('Pending punch has invalid coordinates.');
+        }
+        final type = typeWire == 'clock_out'
+            ? PunchType.clockOut
+            : PunchType.clockIn;
+        pending = PendingPunch(
+          token: token,
+          type: type,
+          idempotencyKey: idem,
+          lat: lat,
+          lng: lng,
+          acc: acc,
+        );
+        final savedState = decoded['state'] is String
+            ? decoded['state'] as String
+            : (type == PunchType.clockOut ? 'clocked_in' : 'not_clocked_in');
+        lookup = LookupResult(
+          employeeId: decoded['employee_id'] is String
+              ? decoded['employee_id'] as String
+              : '',
+          employeeCode: decoded['employee_code'] is String
+              ? decoded['employee_code'] as String
+              : '-',
+          fullName: decoded['full_name'] is String
+              ? decoded['full_name'] as String
+              : 'Employee',
+          state: savedState,
+          siteName: decoded['site_name'] is String
+              ? decoded['site_name'] as String
+              : null,
+        );
+      } catch (_) {
+        await _pendingStore.clear();
+        throw const ApiException(
+          'Saved pending punch was corrupted. Please scan again.',
+        );
+      }
+      final result = await _submitWithUncertainHandling(pending);
+      await _pendingStore.clear();
+      final resolvedLookup = (result.fullName != null &&
+              result.fullName!.isNotEmpty &&
+              lookup.fullName == 'Employee')
+          ? LookupResult(
+              employeeId: lookup.employeeId,
+              employeeCode: lookup.employeeCode,
+              fullName: result.fullName!,
+              state: lookup.state,
+              siteName: lookup.siteName,
+            )
+          : lookup;
+      return PunchOutcome(lookup: resolvedLookup, result: result);
+    } finally {
+      _inFlight = false;
+    }
   }
 
   Future<PunchResult> _submitWithUncertainHandling(

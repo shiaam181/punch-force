@@ -58,7 +58,11 @@ class LoginScreen extends StatelessWidget {
         textFiledConfig: const EmailPhoneTextFieldConfig(
           emailDecoration: InputDecoration(
             labelText: 'Staff Email',
+            hintText: 'Enter your staff email',
             prefixIcon: Icon(Icons.email_outlined),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.all(Radius.circular(16)),
+            ),
           ),
         ),
         passwordConfig: const PasswordTextFieldConfig(

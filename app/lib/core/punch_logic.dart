@@ -27,19 +27,19 @@ extension PunchTypeWire on PunchType {
 ///
 /// | `state`            | send            |
 /// | `clocked_in`       | `clock_out`     |
+/// | `missing_clock_out`| `clock_out`     |
 /// | `not_clocked_in`   | `clock_in`      |
 /// | `clocked_out`      | `clock_in`      |
-/// | `missing_clock_out`| `clock_in`      |
 ///
-/// The website helper (`punchTypeFor` in `src/lib/punch.ts`) defaults an
-/// unknown/missing state to clock-in. This client deliberately does NOT:
-/// for a malformed lookup response the caller must stop and retry the
-/// lookup instead of guessing a punch type.
+/// An open clock-in stays open until the employee scans again — even past
+/// midnight or >20 hours — so `missing_clock_out` also sends `clock_out`
+/// to close the open shift and count the full elapsed time.
+/// Unknown/missing states return null so the caller stops and retries
+/// instead of guessing a punch type.
 PunchType? punchTypeForState(String? state) {
   return switch (state) {
-    'clocked_in' => PunchType.clockOut,
-    'not_clocked_in' || 'clocked_out' || 'missing_clock_out' =>
-      PunchType.clockIn,
+    'clocked_in' || 'missing_clock_out' => PunchType.clockOut,
+    'not_clocked_in' || 'clocked_out' => PunchType.clockIn,
     _ => null, // unknown / missing / malformed — do not guess
   };
 }
@@ -109,6 +109,45 @@ bool accuracyFlagged(double? acc) => acc != null && acc > 100;
 bool gpsFixIsStale(DateTime capturedAt, DateTime now) =>
     now.difference(capturedAt).inSeconds > 30;
 
+/// Format a timestamp as local `HH:mm` (e.g. `16:02`).
+String formatPunchTime(DateTime dt) {
+  final local = dt.toLocal();
+  final h = local.hour.toString().padLeft(2, '0');
+  final m = local.minute.toString().padLeft(2, '0');
+  return '$h:$m';
+}
+
+/// Format a timestamp as local `dd/MM/yy, HH:mm` (e.g. `20/12/26, 16:02`).
+String formatPunchDateTime(DateTime dt) {
+  final local = dt.toLocal();
+  final d = local.day.toString().padLeft(2, '0');
+  final mo = local.month.toString().padLeft(2, '0');
+  final y = (local.year % 100).toString().padLeft(2, '0');
+  return '$d/$mo/$y, ${formatPunchTime(local)}';
+}
+
+/// Total worked hours between [clockIn] and [clockOut], formatted to 1 decimal
+/// place (e.g. `0.0`, `8.5`). Clamped at `0.0` if [clockOut] precedes [clockIn].
+String formatWorkedHours(DateTime clockIn, DateTime clockOut) {
+  final diff = clockOut.toUtc().difference(clockIn.toUtc());
+  final hours = diff.isNegative ? 0.0 : diff.inSeconds / 3600.0;
+  return hours.toStringAsFixed(1);
+}
+
+DateTime? _parseOptionalDateTime(
+  Map<String, dynamic> json,
+  List<String> keys,
+) {
+  for (final key in keys) {
+    final raw = json[key];
+    if (raw is String && raw.isNotEmpty) {
+      final parsed = DateTime.tryParse(raw);
+      if (parsed != null) return parsed;
+    }
+  }
+  return null;
+}
+
 /// Business error codes returned with HTTP 200 + `ok:false`, or raised as
 /// RPC errors. Anything else is unexpected and must not be shown as success.
 enum PunchError {
@@ -171,6 +210,7 @@ class LookupResult {
     this.designation,
     this.siteName,
     this.gpsPolicy,
+    this.clockInAt,
   });
 
   final String employeeId;
@@ -182,6 +222,7 @@ class LookupResult {
   final String? designation;
   final String? siteName;
   final String? gpsPolicy;
+  final DateTime? clockInAt;
 
   /// Parse a `lookup_qr` success body. Returns null when the shape is not
   /// a usable success (caller: stop and retry the lookup, do not punch).
@@ -212,6 +253,14 @@ class LookupResult {
       designation: json['designation'] is String ? json['designation'] as String : null,
       siteName: json['site_name'] is String ? json['site_name'] as String : null,
       gpsPolicy: json['gps_policy'] is String ? json['gps_policy'] as String : null,
+      clockInAt: _parseOptionalDateTime(json, const [
+        'clock_in_at',
+        'open_clock_in_at',
+        'last_clock_in_at',
+        'last_event_at',
+        'opened_at',
+        'since',
+      ]),
     );
   }
 
@@ -237,6 +286,7 @@ class PunchResult {
     this.flagged,
     this.inside,
     this.distanceM,
+    this.clockInAt,
   });
 
   final String eventId;
@@ -246,6 +296,7 @@ class PunchResult {
   final bool? flagged;
   final bool? inside;
   final double? distanceM;
+  final DateTime? clockInAt;
 
   /// Parse a `record_punch` success body. Returns null when it is not a
   /// valid success — the caller must treat that as an UNCERTAIN write
@@ -267,6 +318,10 @@ class PunchResult {
       flagged: json['flagged'] is bool ? json['flagged'] as bool : null,
       inside: json['inside'] is bool ? json['inside'] as bool : null,
       distanceM: distance is num ? distance.toDouble() : null,
+      clockInAt: _parseOptionalDateTime(json, const [
+        'clock_in_at',
+        'open_clock_in_at',
+      ]),
     );
   }
 

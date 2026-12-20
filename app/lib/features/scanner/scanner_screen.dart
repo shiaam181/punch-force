@@ -43,6 +43,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   String? _errorTitle;
   PunchResult? _result;
   LookupResult? _lookup;
+  DateTime? _clockInAt;
   bool _uncertain = false;
   bool _missedPunchYesterday = false;
   bool _showOpenSettings = false;
@@ -223,6 +224,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       _errorTitle = null;
       _result = null;
       _lookup = null;
+      _clockInAt = null;
       _uncertain = false;
       _missedPunchYesterday = false;
       _showOpenSettings = false;
@@ -240,18 +242,20 @@ class _ScannerScreenState extends State<ScannerScreen>
       // Primary source is lookup_qr state ('missing_clock_out'), since
       // operators cannot read attendance_events via ordinary SELECT.
       final missedYesterday = isMissedClockOutState(outcome.lookup.state);
+      final isOut = punchTypeForState(outcome.lookup.state) == PunchType.clockOut;
 
       _playBeepSound();
 
       setState(() {
         _lookup = outcome.lookup;
         _result = result;
+        _clockInAt = outcome.clockInAt;
         _missedPunchYesterday = missedYesterday;
         _busy = false;
       });
 
       _autoResetTimer = Timer(
-        Duration(milliseconds: missedYesterday ? 4200 : 3200),
+        Duration(milliseconds: (missedYesterday || isOut) ? 4200 : 3200),
         () {
           if (mounted) {
             _scanAgain();
@@ -356,16 +360,18 @@ class _ScannerScreenState extends State<ScannerScreen>
         _companyName = outcome.lookup.siteName!;
       }
       final missedYesterday = isMissedClockOutState(outcome.lookup.state);
+      final isOut = punchTypeForState(outcome.lookup.state) == PunchType.clockOut;
       _playBeepSound();
       setState(() {
         _lookup = outcome.lookup;
         _result = outcome.result;
+        _clockInAt = outcome.clockInAt;
         _missedPunchYesterday = missedYesterday;
         _uncertain = false;
         _busy = false;
       });
       _autoResetTimer = Timer(
-        Duration(milliseconds: missedYesterday ? 4200 : 3200),
+        Duration(milliseconds: (missedYesterday || isOut) ? 4200 : 3200),
         () {
           if (mounted) _scanAgain();
         },
@@ -444,6 +450,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       _errorTitle = null;
       _result = null;
       _lookup = null;
+      _clockInAt = null;
       _uncertain = false;
       _missedPunchYesterday = false;
       _showOpenSettings = false;
@@ -457,6 +464,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       setState(() {
         _lookup = null;
         _result = null;
+        _clockInAt = null;
         _error = null;
         _errorTitle = null;
         _uncertain = false;
@@ -470,12 +478,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     await widget.auth.signOut();
   }
 
-  String _formatTime(DateTime dt) {
-    final local = dt.toLocal();
-    final h = local.hour.toString().padLeft(2, '0');
-    final m = local.minute.toString().padLeft(2, '0');
-    return '$h:$m';
-  }
+  String _formatTime(DateTime dt) => formatPunchTime(dt);
 
   String _formatDate(DateTime dt) {
     final local = dt.toLocal();
@@ -616,7 +619,7 @@ class _ScannerScreenState extends State<ScannerScreen>
                           style: TextStyle(color: Colors.grey.shade700),
                         ),
                         const Text(
-                          'Punch Force v0.1.2+6',
+                          'Punch Force v0.1.3+7',
                           style: TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ],
@@ -944,20 +947,24 @@ class _ScannerScreenState extends State<ScannerScreen>
                                         : const Color(0xFFFF5252),
                                     child: Text(
                                       _lookup!.fullName,
-                                      textAlign: TextAlign.center,
+                                      textAlign: TextAlign.left,
                                       style: const TextStyle(
                                         color: Colors.white,
                                         fontSize: 22,
                                         fontWeight: FontWeight.bold,
-                                        letterSpacing: 0.5,
+                                        letterSpacing: 0.3,
                                       ),
                                     ),
                                   ),
 
                                   // Body
                                   Padding(
-                                    padding: const EdgeInsets.all(20),
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 20,
+                                      horizontal: 22,
+                                    ),
                                     child: Column(
+                                      mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Row(
                                           mainAxisAlignment: MainAxisAlignment.center,
@@ -966,37 +973,82 @@ class _ScannerScreenState extends State<ScannerScreen>
                                               isClockIn
                                                   ? Icons.login_rounded
                                                   : Icons.logout_rounded,
-                                              size: 38,
+                                              size: 48,
                                               color: isClockIn
                                                   ? const Color(0xFF2E7D32)
                                                   : const Color(0xFFFF5252),
                                             ),
-                                            const SizedBox(width: 12),
-                                            Text(
-                                              isClockIn ? 'In' : 'Out',
-                                              style: TextStyle(
-                                                fontSize: 32,
-                                                fontWeight: FontWeight.bold,
-                                                color: isClockIn
-                                                    ? const Color(0xFF2E7D32)
-                                                    : const Color(0xFFFF5252),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 12),
-                                            Text(
-                                              _formatTime(_result!.occurredAt),
-                                              style: TextStyle(
-                                                fontSize: 28,
-                                                fontWeight: FontWeight.bold,
-                                                color: isClockIn
-                                                    ? const Color(0xFF2E7D32)
-                                                    : const Color(0xFFFF5252),
-                                              ),
+                                            const SizedBox(width: 16),
+                                            Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Text(
+                                                  isClockIn ? 'In' : 'Out',
+                                                  style: TextStyle(
+                                                    fontSize: 28,
+                                                    fontWeight: FontWeight.bold,
+                                                    height: 1.1,
+                                                    color: isClockIn
+                                                        ? const Color(0xFF2E7D32)
+                                                        : const Color(0xFFFF5252),
+                                                  ),
+                                                ),
+                                                Text(
+                                                  _formatTime(_result!.occurredAt),
+                                                  style: TextStyle(
+                                                    fontSize: 28,
+                                                    fontWeight: FontWeight.bold,
+                                                    height: 1.15,
+                                                    color: isClockIn
+                                                        ? const Color(0xFF2E7D32)
+                                                        : const Color(0xFFFF5252),
+                                                  ),
+                                                ),
+                                              ],
                                             ),
                                           ],
                                         ),
+                                        if (!isClockIn) ...[
+                                          const SizedBox(height: 16),
+                                          if (_clockInAt != null) ...[
+                                            _buildTimeDetailRow(
+                                              'In:',
+                                              formatPunchDateTime(_clockInAt!),
+                                            ),
+                                            const SizedBox(height: 6),
+                                          ],
+                                          _buildTimeDetailRow(
+                                            'Out:',
+                                            formatPunchDateTime(_result!.occurredAt),
+                                          ),
+                                          if (_clockInAt != null) ...[
+                                            const SizedBox(height: 12),
+                                            Text(
+                                              'Hours',
+                                              style: TextStyle(
+                                                fontSize: 18,
+                                                fontWeight: FontWeight.w700,
+                                                color: Colors.grey.shade700,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 2),
+                                            Text(
+                                              formatWorkedHours(
+                                                _clockInAt!,
+                                                _result!.occurredAt,
+                                              ),
+                                              style: const TextStyle(
+                                                fontSize: 32,
+                                                fontWeight: FontWeight.w800,
+                                                color: Color(0xFF1565C0),
+                                                height: 1.1,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
                                         if (_missedPunchYesterday) ...[
-                                          const SizedBox(height: 10),
+                                          const SizedBox(height: 12),
                                           Container(
                                             padding: const EdgeInsets.symmetric(
                                               horizontal: 14,
@@ -1033,7 +1085,7 @@ class _ScannerScreenState extends State<ScannerScreen>
                                           ),
                                         ],
                                         if (_result!.duplicate) ...[
-                                          const SizedBox(height: 8),
+                                          const SizedBox(height: 10),
                                           Container(
                                             padding: const EdgeInsets.symmetric(
                                               horizontal: 12,
@@ -1056,26 +1108,6 @@ class _ScannerScreenState extends State<ScannerScreen>
                                             ),
                                           ),
                                         ],
-                                        const SizedBox(height: 12),
-                                        Text(
-                                          'ID: ${_lookup!.employeeCode}',
-                                          style: TextStyle(
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w600,
-                                            color: Colors.grey.shade700,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          (_lookup!.siteName != null &&
-                                                  _lookup!.siteName!.isNotEmpty)
-                                              ? _lookup!.siteName!
-                                              : 'Punch Force',
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            color: Colors.grey.shade600,
-                                          ),
-                                        ),
                                       ],
                                     ),
                                   ),
@@ -1207,6 +1239,30 @@ class _ScannerScreenState extends State<ScannerScreen>
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildTimeDetailRow(String label, String value) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w500,
+            color: Colors.grey.shade600,
+          ),
+        ),
+        Text(
+          value,
+          style: const TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF1F2937),
+          ),
+        ),
+      ],
     );
   }
 }

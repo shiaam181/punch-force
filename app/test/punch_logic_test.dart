@@ -3,14 +3,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:punch_force/core/punch_logic.dart';
 
 void main() {
-  group('punchTypeForState — handoff §4 toggle table', () {
-    test('clocked_in -> clock_out', () {
+  group('punchTypeForState — open shift stays open until next scan', () {
+    test('clocked_in / missing_clock_out -> clock_out', () {
       expect(punchTypeForState('clocked_in'), PunchType.clockOut);
+      expect(punchTypeForState('missing_clock_out'), PunchType.clockOut);
     });
-    test('not_clocked_in / clocked_out / missing_clock_out -> clock_in', () {
+    test('not_clocked_in / clocked_out -> clock_in', () {
       expect(punchTypeForState('not_clocked_in'), PunchType.clockIn);
       expect(punchTypeForState('clocked_out'), PunchType.clockIn);
-      expect(punchTypeForState('missing_clock_out'), PunchType.clockIn);
     });
     test('unknown / missing state -> null, never a guess', () {
       expect(punchTypeForState('something_new'), isNull);
@@ -294,6 +294,39 @@ void main() {
       expect(p.toWireJson()['_lat'], isNull);
       expect(p.toWireJson()['_type'], 'clock_out');
       expect(p.toWireJson()['_override'], isFalse);
+    });
+  });
+
+  group('Time formatters and worked hours', () {
+    test('formatPunchTime formats local HH:mm', () {
+      final dt = DateTime(2026, 12, 20, 16, 2);
+      expect(formatPunchTime(dt), '16:02');
+    });
+    test('formatPunchDateTime formats local dd/MM/yy, HH:mm', () {
+      final dt = DateTime(2026, 12, 20, 16, 2);
+      expect(formatPunchDateTime(dt), '20/12/26, 16:02');
+    });
+    test('formatWorkedHours computes rounded hours including multi-day shifts', () {
+      final inTime = DateTime.utc(2026, 12, 20, 8, 0);
+      final outSame = DateTime.utc(2026, 12, 20, 8, 0, 30);
+      final outLater = DateTime.utc(2026, 12, 20, 16, 30);
+      final prevDayIn = DateTime.utc(2026, 12, 19, 8, 0);
+      final nextDayOut = DateTime.utc(2026, 12, 20, 12, 30);
+      expect(formatWorkedHours(inTime, outSame), '0.0');
+      expect(formatWorkedHours(inTime, outLater), '8.5');
+      expect(formatWorkedHours(prevDayIn, nextDayOut), '28.5');
+      expect(formatWorkedHours(outLater, inTime), '0.0');
+    });
+    test('LookupResult.fromJson parses optional clock_in_at timestamp', () {
+      final r = LookupResult.fromJson({
+        'ok': true,
+        'employee_id': 'e1',
+        'employee_code': 'DYA-001',
+        'full_name': 'Mubarak M Al Sharougi',
+        'state': 'clocked_in',
+        'clock_in_at': '2026-12-20T05:00:00Z',
+      });
+      expect(r?.clockInAt, DateTime.parse('2026-12-20T05:00:00Z'));
     });
   });
 }

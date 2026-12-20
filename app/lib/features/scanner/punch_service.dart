@@ -12,9 +12,14 @@ import 'scanner_api.dart';
 /// result. The display name/code come from the lookup — a duplicate punch
 /// success has fewer fields and must not be asked to supply them.
 class PunchOutcome {
-  const PunchOutcome({required this.lookup, required this.result});
+  const PunchOutcome({
+    required this.lookup,
+    required this.result,
+    this.clockInAt,
+  });
   final LookupResult lookup;
   final PunchResult result;
+  final DateTime? clockInAt;
 }
 
 /// The punch lifecycle (handoff §7) — the heart of the scanner.
@@ -61,6 +66,7 @@ class PunchService {
 
   Set<String> _activeProjectIds = const <String>{};
   final Map<String, bool> _gpsTaggingCache = <String, bool>{};
+  final Map<String, DateTime> _lastClockInByEmployee = <String, DateTime>{};
 
   /// Sets the operator's active project IDs (used to resolve `project_settings`
   /// when `lookup_qr` does not include `project_id`), pruning cached settings
@@ -206,24 +212,49 @@ class PunchService {
         'full_name': lookup.fullName,
         'state': lookup.state,
         'site_name': lookup.siteName,
+        'clock_in_at': lookup.clockInAt?.toIso8601String(),
       }));
 
       final result = await _submitWithUncertainHandling(pending);
       await _pendingStore.clear();
-      return PunchOutcome(lookup: lookup, result: result);
+      final clockInAt = _recordAndResolveClockIn(type, lookup, result);
+      return PunchOutcome(lookup: lookup, result: result, clockInAt: clockInAt);
     } finally {
       _inFlight = false;
     }
   }
 
+  DateTime? _recordAndResolveClockIn(
+    PunchType type,
+    LookupResult lookup,
+    PunchResult result,
+  ) {
+    if (type == PunchType.clockIn) {
+      if (lookup.employeeId.isNotEmpty) {
+        _lastClockInByEmployee[lookup.employeeId] = result.occurredAt;
+      }
+      return null;
+    }
+    final resolved = result.clockInAt ??
+        lookup.clockInAt ??
+        (lookup.employeeId.isNotEmpty
+            ? _lastClockInByEmployee[lookup.employeeId]
+            : null);
+    if (lookup.employeeId.isNotEmpty) {
+      _lastClockInByEmployee.remove(lookup.employeeId);
+    }
+    return resolved;
+  }
+
   /// Discard any stored pending uncertain punch (e.g., on explicit cancel).
   Future<void> clearPending() => _pendingStore.clear();
 
-  /// Clears cached project settings, active project IDs, and any pending
-  /// uncertain punch on sign-out or account change.
+  /// Clears cached project settings, active project IDs, last clock-in times,
+  /// and any pending uncertain punch on sign-out or account change.
   Future<void> clearSessionCache() async {
     _activeProjectIds = const <String>{};
     _gpsTaggingCache.clear();
+    _lastClockInByEmployee.clear();
     await _pendingStore.clear();
   }
 
@@ -292,6 +323,9 @@ class PunchService {
           siteName: decoded['site_name'] is String
               ? decoded['site_name'] as String
               : null,
+          clockInAt: decoded['clock_in_at'] is String
+              ? DateTime.tryParse(decoded['clock_in_at'] as String)
+              : null,
         );
       } catch (_) {
         await _pendingStore.clear();
@@ -310,9 +344,19 @@ class PunchService {
               fullName: result.fullName!,
               state: lookup.state,
               siteName: lookup.siteName,
+              clockInAt: lookup.clockInAt,
             )
           : lookup;
-      return PunchOutcome(lookup: resolvedLookup, result: result);
+      final clockInAt = _recordAndResolveClockIn(
+        pending.type,
+        resolvedLookup,
+        result,
+      );
+      return PunchOutcome(
+        lookup: resolvedLookup,
+        result: result,
+        clockInAt: clockInAt,
+      );
     } finally {
       _inFlight = false;
     }

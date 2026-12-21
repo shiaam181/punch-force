@@ -651,7 +651,7 @@ class _ScannerScreenState extends State<ScannerScreen>
                           style: TextStyle(color: Colors.grey.shade700),
                         ),
                         const Text(
-                          'Punch Force v0.1.5+9',
+                          'Punch Force v0.1.6+10',
                           style: TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ],

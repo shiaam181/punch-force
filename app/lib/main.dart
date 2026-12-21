@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'core/app_update_service.dart';
 import 'core/config.dart';
 import 'core/secure_storage.dart';
 import 'core/ui/buffering_screen.dart';
@@ -101,7 +102,8 @@ class _Gate extends StatefulWidget {
   State<_Gate> createState() => _GateState();
 }
 
-class _GateState extends State<_Gate> {
+class _GateState extends State<_Gate> with WidgetsBindingObserver {
+  final AppUpdateService _updater = AppUpdateService();
   Future<Set<String>>? _access;
   StreamSubscription<AuthState>? _authSub;
   String? _currentUserId;
@@ -109,6 +111,10 @@ class _GateState extends State<_Gate> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_updater.checkAndPrompt());
+    });
     _currentUserId = widget.auth.currentUser?.id;
     if (_currentUserId != null) {
       _access = widget.auth.loadOperatorProjects();
@@ -135,7 +141,15 @@ class _GateState extends State<_Gate> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_updater.checkAndPrompt());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _authSub?.cancel();
     super.dispose();
   }

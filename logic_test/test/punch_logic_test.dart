@@ -329,4 +329,70 @@ void main() {
       expect(r?.clockInAt, DateTime.parse('2026-12-20T05:00:00Z'));
     });
   });
+
+  group('scan_and_punch single-round-trip RPC', () {
+    test('PendingScanAndPunch sends exact keys', () {
+      final p = PendingScanAndPunch(
+        token: 'EMP1:abc',
+        idempotencyKey: 'uuid-9',
+        lat: 24.7,
+        lng: 46.6,
+        acc: 15,
+      );
+      expect(p.toWireJson(), {
+        '_token': 'EMP1:abc',
+        '_lat': 24.7,
+        '_lng': 46.6,
+        '_acc': 15,
+        '_idem': 'uuid-9',
+      });
+    });
+
+    test('isMissingScanAndPunchRpcError detects missing RPC codes', () {
+      expect(isMissingScanAndPunchRpcError(code: 'PGRST202'), isTrue);
+      expect(isMissingScanAndPunchRpcError(code: '42883'), isTrue);
+      expect(
+        isMissingScanAndPunchRpcError(
+          message: 'Could not find the function public.scan_and_punch in schema cache',
+        ),
+        isTrue,
+      );
+      expect(
+        isMissingScanAndPunchRpcError(
+          code: '42501',
+          message: 'permission denied',
+        ),
+        isFalse,
+      );
+    });
+
+    test('ScanAndPunchResult.fromJson normalizes state for clock_out cards', () {
+      final parsed = ScanAndPunchResult.fromJson({
+        'ok': true,
+        'event_id': 'ev-10',
+        'type': 'clock_out',
+        'occurred_at': '2026-12-21T08:30:00Z',
+        'state': 'clocked_out',
+        'employee_id': 'emp-1',
+        'employee_code': 'DYA-001',
+        'full_name': 'Mubarak M Al Sharougi',
+        'clock_in_at': '2026-12-20T05:00:00Z',
+      });
+      expect(parsed, isNotNull);
+      expect(parsed!.type, PunchType.clockOut);
+      expect(punchTypeForState(parsed.lookup.state), PunchType.clockOut);
+      expect(parsed.lookup.clockInAt, DateTime.parse('2026-12-20T05:00:00Z'));
+    });
+
+    test('ScanAndPunchResult.fromJson rejects missing type or event_id', () {
+      expect(
+        ScanAndPunchResult.fromJson({
+          'ok': true,
+          'event_id': 'ev-11',
+          'occurred_at': '2026-12-21T08:30:00Z',
+        }),
+        isNull,
+      );
+    });
+  });
 }

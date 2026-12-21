@@ -50,15 +50,32 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   Timer? _clockTimer;
   Timer? _autoResetTimer;
+  Timer? _gpsWarmTimer;
   DateTime _now = DateTime.now();
 
   String _companyName = 'Punch Force';
+
+  void _startGpsWarmTimer() {
+    _gpsWarmTimer?.cancel();
+    unawaited(widget.punch.warmUpLocation());
+    _gpsWarmTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (mounted) {
+        unawaited(widget.punch.warmUpLocation());
+      }
+    });
+  }
+
+  void _stopGpsWarmTimer() {
+    _gpsWarmTimer?.cancel();
+    _gpsWarmTimer = null;
+  }
 
   @override
   void initState() {
     super.initState();
     widget.punch.setActiveProjectIds(widget.operatorProjectIds);
     unawaited(widget.punch.prefetchGpsLocationTagging());
+    _startGpsWarmTimer();
     WidgetsBinding.instance.addObserver(this);
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) {
@@ -80,6 +97,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   void dispose() {
     _clockTimer?.cancel();
     _autoResetTimer?.cancel();
+    _stopGpsWarmTimer();
     _audioPlayer.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _controller.dispose();
@@ -89,9 +107,13 @@ class _ScannerScreenState extends State<ScannerScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
+      _stopGpsWarmTimer();
       unawaited(_safeStopCamera());
-    } else if (state == AppLifecycleState.resumed && !_paused) {
-      unawaited(_safeStartCamera());
+    } else if (state == AppLifecycleState.resumed) {
+      _startGpsWarmTimer();
+      if (!_paused) {
+        unawaited(_safeStartCamera());
+      }
     }
   }
 
@@ -231,7 +253,14 @@ class _ScannerScreenState extends State<ScannerScreen>
     });
 
     try {
-      final outcome = await widget.punch.punch(raw);
+      final outcome = await widget.punch.punch(
+        raw,
+        onStatus: (status) {
+          if (mounted && _busy) {
+            setState(() => _status = status);
+          }
+        },
+      );
       final result = outcome.result;
       if (!mounted) return;
 
@@ -255,7 +284,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       });
 
       _autoResetTimer = Timer(
-        Duration(milliseconds: (missedYesterday || isOut) ? 4200 : 3200),
+        Duration(milliseconds: (missedYesterday || isOut) ? 3200 : 2000),
         () {
           if (mounted) {
             _scanAgain();
@@ -455,11 +484,14 @@ class _ScannerScreenState extends State<ScannerScreen>
       _missedPunchYesterday = false;
       _showOpenSettings = false;
     });
-    unawaited(_safeStartCamera());
+    if (!_controller.value.isRunning) {
+      unawaited(_safeStartCamera());
+    }
   }
 
   Future<void> _signOut() async {
     _autoResetTimer?.cancel();
+    _stopGpsWarmTimer();
     if (mounted) {
       setState(() {
         _lookup = null;
@@ -619,7 +651,7 @@ class _ScannerScreenState extends State<ScannerScreen>
                           style: TextStyle(color: Colors.grey.shade700),
                         ),
                         const Text(
-                          'Punch Force v0.1.4+8',
+                          'Punch Force v0.1.5+9',
                           style: TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ],

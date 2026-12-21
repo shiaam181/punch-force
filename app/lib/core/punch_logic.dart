@@ -367,3 +367,103 @@ class PendingPunch {
         '_override': false,
       };
 }
+
+/// Wire payload for the single-round-trip `scan_and_punch(_token, _lat, _lng, _acc, _idem)` RPC.
+class PendingScanAndPunch {
+  const PendingScanAndPunch({
+    required this.token,
+    required this.idempotencyKey,
+    required this.lat,
+    required this.lng,
+    required this.acc,
+  });
+
+  final String token; // opaque QR credential — never log this
+  final String idempotencyKey; // fresh random UUID for this logical punch
+  final double? lat;
+  final double? lng;
+  final double? acc;
+
+  Map<String, dynamic> toWireJson() => {
+        '_token': token,
+        '_lat': lat,
+        '_lng': lng,
+        '_acc': acc,
+        '_idem': idempotencyKey,
+      };
+}
+
+/// Returns true when the backend error indicates `scan_and_punch` has not
+/// been deployed yet (so the app can fall back cleanly to `lookup_qr` +
+/// `record_punch`).
+bool isMissingScanAndPunchRpcError({String? code, String? message}) {
+  final normalizedCode = (code ?? '').trim().toUpperCase();
+  if (normalizedCode == 'PGRST202' || normalizedCode == '42883') {
+    return true;
+  }
+  final normalizedMessage = (message ?? '').toLowerCase();
+  return normalizedMessage.contains('scan_and_punch') &&
+      (normalizedMessage.contains('could not find') ||
+          normalizedMessage.contains('does not exist') ||
+          normalizedMessage.contains('not found'));
+}
+
+/// Combined result returned by the single-round-trip `scan_and_punch` RPC.
+class ScanAndPunchResult {
+  const ScanAndPunchResult({
+    required this.type,
+    required this.lookup,
+    required this.result,
+  });
+
+  final PunchType type;
+  final LookupResult lookup;
+  final PunchResult result;
+
+  /// Parses a `scan_and_punch` `ok: true` response into [type], [lookup], and
+  /// [result]. Returns null when the response shape is incomplete/malformed
+  /// (caller treats that as an UNCERTAIN write and keeps the idempotency key).
+  static ScanAndPunchResult? fromJson(Map<String, dynamic> json) {
+    final punch = PunchResult.fromJson(json);
+    if (punch == null) return null;
+    final rawType = json['type'];
+    if (rawType != 'clock_in' && rawType != 'clock_out') return null;
+    final type = rawType == 'clock_out' ? PunchType.clockOut : PunchType.clockIn;
+
+    final rawState = json['state'];
+    final prePunchState = type == PunchType.clockOut
+        ? (rawState == 'missing_clock_out' ? 'missing_clock_out' : 'clocked_in')
+        : 'not_clocked_in';
+
+    final lookup = LookupResult(
+      employeeId:
+          json['employee_id'] is String ? json['employee_id'] as String : '',
+      employeeCode:
+          json['employee_code'] is String ? json['employee_code'] as String : '-',
+      fullName: json['full_name'] is String &&
+              (json['full_name'] as String).isNotEmpty
+          ? json['full_name'] as String
+          : (punch.fullName ?? 'Employee'),
+      state: prePunchState,
+      projectId:
+          json['project_id'] is String ? json['project_id'] as String : null,
+      department:
+          json['department'] is String ? json['department'] as String : null,
+      designation:
+          json['designation'] is String ? json['designation'] as String : null,
+      siteName:
+          json['site_name'] is String ? json['site_name'] as String : null,
+      gpsPolicy:
+          json['gps_policy'] is String ? json['gps_policy'] as String : null,
+      clockInAt: punch.clockInAt ??
+          _parseOptionalDateTime(json, const [
+            'clock_in_at',
+            'open_clock_in_at',
+            'last_clock_in_at',
+            'opened_at',
+            'since',
+          ]),
+    );
+    return ScanAndPunchResult(type: type, lookup: lookup, result: punch);
+  }
+}

@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/punch_logic.dart';
@@ -59,14 +61,24 @@ class PunchService {
   final PendingPunchStore _pendingStore;
   final Uuid _uuid;
 
-  static const Duration bestEffortGpsTimeout = Duration(seconds: 5);
+  static const Duration bestEffortGpsTimeout = Duration(seconds: 3);
+  static const Duration settingsCacheTtl = Duration(minutes: 5);
+  static const Duration settingsBackgroundRefreshAge = Duration(minutes: 1);
 
   bool _inFlight = false;
   bool get isBusy => _inFlight;
 
+  // Null = not yet probed, true = deployed, false = not deployed (fallback).
+  bool? _scanAndPunchAvailable;
+
   Set<String> _activeProjectIds = const <String>{};
   final Map<String, bool> _gpsTaggingCache = <String, bool>{};
+  final Map<String, DateTime> _gpsTaggingCachedAt = <String, DateTime>{};
   final Map<String, DateTime> _lastClockInByEmployee = <String, DateTime>{};
+
+  /// Quietly warms up foreground GPS when permission is already granted so
+  /// scans can reuse a fresh fix in 0 ms. Never prompts or throws.
+  Future<void> warmUpLocation() => _location.warmUp();
 
   /// Sets the operator's active project IDs (used to resolve `project_settings`
   /// when `lookup_qr` does not include `project_id`), pruning cached settings
@@ -74,6 +86,7 @@ class PunchService {
   void setActiveProjectIds(Set<String> projectIds) {
     _activeProjectIds = Set<String>.unmodifiable(projectIds);
     _gpsTaggingCache.removeWhere((id, _) => !_activeProjectIds.contains(id));
+    _gpsTaggingCachedAt.removeWhere((id, _) => !_activeProjectIds.contains(id));
   }
 
   /// Prefetches and caches `gps_location_tagging` from `project_settings`
@@ -81,11 +94,11 @@ class PunchService {
   Future<void> prefetchGpsLocationTagging() async {
     final ids = List<String>.from(_activeProjectIds);
     for (final projectId in ids) {
-      await _resolveGpsLocationTagging(projectId);
+      await _refreshGpsLocationTagging(projectId);
     }
   }
 
-  Future<bool> _resolveGpsLocationTagging(String projectId) async {
+  Future<bool> _refreshGpsLocationTagging(String projectId) async {
     final fallback = _gpsTaggingCache[projectId] ?? true;
     final enabled = await _api.gpsLocationTaggingEnabled(
       projectId,
@@ -93,8 +106,27 @@ class PunchService {
     );
     if (_activeProjectIds.contains(projectId) || _activeProjectIds.isEmpty) {
       _gpsTaggingCache[projectId] = enabled;
+      _gpsTaggingCachedAt[projectId] = DateTime.now().toUtc();
     }
     return enabled;
+  }
+
+  /// Returns cached `gps_location_tagging` immediately when fresh (< 5 min),
+  /// refreshing in the background after 1 min so scans don't block on an
+  /// extra network round-trip.
+  Future<bool> _resolveGpsLocationTagging(String projectId) async {
+    final cached = _gpsTaggingCache[projectId];
+    final cachedAt = _gpsTaggingCachedAt[projectId];
+    if (cached != null && cachedAt != null) {
+      final age = DateTime.now().toUtc().difference(cachedAt);
+      if (age < settingsCacheTtl) {
+        if (age >= settingsBackgroundRefreshAge) {
+          unawaited(_refreshGpsLocationTagging(projectId));
+        }
+        return cached;
+      }
+    }
+    return _refreshGpsLocationTagging(projectId);
   }
 
   /// Full scan flow for one accepted QR token. Returns the lookup +
@@ -102,15 +134,95 @@ class PunchService {
   /// for business failures, [ApiException] for transport/auth problems,
   /// and [UncertainPunch] when the write may have landed — the UI offers
   /// "Retry same punch", which calls [retryPending] with the frozen key.
-  Future<PunchOutcome> punch(String token) async {
+  Future<PunchOutcome> punch(
+    String token, {
+    void Function(String status)? onStatus,
+  }) async {
     if (_inFlight) {
       throw const ApiException('A punch is already in progress.');
     }
     _inFlight = true;
+    final sw = Stopwatch()..start();
     try {
-      // Lookup first — a successful lookup writes nothing and does not
-      // guarantee the later punch will succeed.
+      onStatus?.call('Checking card…');
+
+      // Kick off best-effort GPS in parallel with lookup_qr when the active
+      // project has tagging enabled (or not yet loaded as false) so scans
+      // don't pay sequential GPS + network latency.
+      final activeSingleProject =
+          _activeProjectIds.length == 1 ? _activeProjectIds.first : null;
+      final cachedTagging = activeSingleProject != null
+          ? _gpsTaggingCache[activeSingleProject]
+          : null;
+      final syncFix = cachedTagging != false ? _location.cachedFreshFix : null;
+      Future<Position?>? parallelBestEffortGps;
+      if (cachedTagging != false && syncFix == null) {
+        parallelBestEffortGps = _location
+            .currentFix(
+              timeLimit: bestEffortGpsTimeout,
+              bestEffort: true,
+            )
+            .catchError((_) => null);
+      }
+
+      final idempotencyKey = _uuid.v4();
+
+      // Fast path: try the single-round-trip `scan_and_punch` RPC first when
+      // available (or not yet probed). NEVER block the HTTP call waiting for
+      // GPS — send any already-warmed fix in 0 ms (geofenced sites retry with
+      // high-accuracy GPS automatically if the server answers gps_required).
+      if (_scanAndPunchAvailable != false) {
+        try {
+          double? fastLat;
+          double? fastLng;
+          double? fastAcc;
+          if (syncFix != null &&
+              validCoordinates(
+                syncFix.latitude,
+                syncFix.longitude,
+                syncFix.accuracy,
+              )) {
+            fastLat = syncFix.latitude;
+            fastLng = syncFix.longitude;
+            fastAcc = syncFix.accuracy;
+          }
+
+          final combined = await _submitScanAndPunch(
+            token: token,
+            idempotencyKey: idempotencyKey,
+            lat: fastLat,
+            lng: fastLng,
+            acc: fastAcc,
+            onStatus: onStatus,
+          );
+          _scanAndPunchAvailable = true;
+          await _pendingStore.clear();
+          final clockInAt = _recordAndResolveClockIn(
+            combined.type,
+            combined.lookup,
+            combined.result,
+          );
+          debugPrint(
+            '[PERF] scan_and_punch TOTAL=${sw.elapsedMilliseconds}ms (hasGps=${fastLat != null})',
+          );
+          return PunchOutcome(
+            lookup: combined.lookup,
+            result: combined.result,
+            clockInAt: clockInAt,
+          );
+        } on ScanAndPunchUnavailable {
+          _scanAndPunchAvailable = false;
+          debugPrint(
+            '[PERF] scan_and_punch unavailable at ${sw.elapsedMilliseconds}ms; falling back to 2-step',
+          );
+          // Fall through seamlessly to lookup_qr + record_punch.
+        }
+      }
+
+      // Standard two-step flow: lookup_qr -> record_punch.
+      final lookupSw = Stopwatch()..start();
       final lookup = await _api.lookupQr(token);
+      final lookupMs = lookupSw.elapsedMilliseconds;
 
       // Toggle from the lookup state. Unknown/missing state → null →
       // stop here, do not guess (see punch_logic.dart).
@@ -139,6 +251,7 @@ class PunchService {
               ? await _resolveGpsLocationTagging(resolvedProjectId)
               : true);
 
+      final gpsSw = Stopwatch()..start();
       double? lat;
       double? lng;
       double? acc;
@@ -147,15 +260,13 @@ class PunchService {
         gpsLocationTagging: gpsLocationTagging,
       )) {
         if (geofenceRequired) {
+          onStatus?.call('Getting location…');
           final fix = await _location.currentFix();
           if (fix != null) {
             lat = fix.latitude;
             lng = fix.longitude;
             acc = fix.accuracy;
           }
-          debugPrint(
-            'GPS acquired: hasFix=${fix != null}, policy=${lookup.gpsPolicy}',
-          );
           // fix == null → send nulls; the server decides (gps_required
           // when site coordinates are configured, accepted otherwise).
           // Never substitute (0, 0) or a site coordinate.
@@ -165,12 +276,16 @@ class PunchService {
             );
           }
         } else {
-          // Best-effort GPS tagging on punch-anywhere site: never block the
-          // punch if GPS fails, times out, or permission is denied.
+          // Best-effort GPS tagging on punch-anywhere site: reuse the warmed
+          // fix (0 ms) or the parallel fix started alongside lookup_qr; never
+          // block on denial/timeout.
           try {
-            final fix = await _location.currentFix(
-              timeLimit: bestEffortGpsTimeout,
-            );
+            final fix = syncFix ??
+                await (parallelBestEffortGps ??
+                    _location.currentFix(
+                      timeLimit: bestEffortGpsTimeout,
+                      bestEffort: true,
+                    ));
             if (fix != null &&
                 validCoordinates(fix.latitude, fix.longitude, fix.accuracy)) {
               lat = fix.latitude;
@@ -182,21 +297,22 @@ class PunchService {
             lng = null;
             acc = null;
           }
-          debugPrint(
-            'Best-effort GPS tag: hasFix=${lat != null}, tagging=$gpsLocationTagging',
-          );
         }
       }
+      final gpsMs = gpsSw.elapsedMilliseconds;
+
+      onStatus?.call('Saving punch…');
 
       // Freeze one logical punch: fresh UUID, never reused across scans.
       final pending = PendingPunch(
         token: token,
         type: type,
-        idempotencyKey: _uuid.v4(),
+        idempotencyKey: idempotencyKey,
         lat: lat,
         lng: lng,
         acc: acc,
       );
+      final saveSw = Stopwatch()..start();
       await _pendingStore.save(jsonEncode({
         'token': pending.token,
         'type': pending.type.wire,
@@ -214,13 +330,82 @@ class PunchService {
         'site_name': lookup.siteName,
         'clock_in_at': lookup.clockInAt?.toIso8601String(),
       }));
+      final saveMs = saveSw.elapsedMilliseconds;
 
+      final recordSw = Stopwatch()..start();
       final result = await _submitWithUncertainHandling(pending);
+      final recordMs = recordSw.elapsedMilliseconds;
       await _pendingStore.clear();
       final clockInAt = _recordAndResolveClockIn(type, lookup, result);
+      debugPrint(
+        '[PERF] 2-step lookup=${lookupMs}ms gps=${gpsMs}ms save=${saveMs}ms record=${recordMs}ms TOTAL=${sw.elapsedMilliseconds}ms (hasGps=${lat != null})',
+      );
       return PunchOutcome(lookup: lookup, result: result, clockInAt: clockInAt);
     } finally {
       _inFlight = false;
+    }
+  }
+
+  Future<ScanAndPunchResult> _submitScanAndPunch({
+    required String token,
+    required String idempotencyKey,
+    required double? lat,
+    required double? lng,
+    required double? acc,
+    void Function(String status)? onStatus,
+  }) async {
+    Future<ScanAndPunchResult> attempt(
+      double? aLat,
+      double? aLng,
+      double? aAcc,
+    ) async {
+      final pending = PendingScanAndPunch(
+        token: token,
+        idempotencyKey: idempotencyKey,
+        lat: aLat,
+        lng: aLng,
+        acc: aAcc,
+      );
+      await _pendingStore.save(jsonEncode({
+        'mode': 'scan_and_punch',
+        'token': pending.token,
+        'idem': pending.idempotencyKey,
+        'lat': pending.lat,
+        'lng': pending.lng,
+        'acc': pending.acc,
+      }));
+      try {
+        return await _api.scanAndPunch(pending);
+      } on ScanAndPunchUnavailable {
+        await _pendingStore.clear();
+        rethrow;
+      } on ApiException catch (e) {
+        if (e.isUncertain) {
+          throw UncertainPunch(e.message);
+        }
+        await _pendingStore.clear();
+        rethrow;
+      } on PunchFailure {
+        await _pendingStore.clear();
+        rethrow;
+      }
+    }
+
+    try {
+      return await attempt(lat, lng, acc);
+    } on PunchFailure catch (e) {
+      // If a geofenced site rejected missing GPS on the fast path, acquire
+      // a high-accuracy fix and retry once with the same idempotency key.
+      if (e.error == PunchError.gpsRequired && lat == null && lng == null) {
+        onStatus?.call('Getting location…');
+        final fix = await _location.currentFix();
+        if (fix != null &&
+            validCoordinates(fix.latitude, fix.longitude, fix.accuracy)) {
+          onStatus?.call('Saving punch…');
+          return attempt(fix.latitude, fix.longitude, fix.accuracy);
+        }
+      }
+      rethrow;
     }
   }
 
@@ -250,11 +435,14 @@ class PunchService {
   Future<void> clearPending() => _pendingStore.clear();
 
   /// Clears cached project settings, active project IDs, last clock-in times,
-  /// and any pending uncertain punch on sign-out or account change.
+  /// cached GPS fix, RPC capability probe, and any pending uncertain punch.
   Future<void> clearSessionCache() async {
+    _scanAndPunchAvailable = null;
     _activeProjectIds = const <String>{};
     _gpsTaggingCache.clear();
+    _gpsTaggingCachedAt.clear();
     _lastClockInByEmployee.clear();
+    _location.clearCache();
     await _pendingStore.clear();
   }
 
@@ -272,13 +460,74 @@ class PunchService {
       if (stored == null) {
         throw const ApiException('No pending punch to retry.');
       }
+      final Map<String, dynamic> decoded;
+      try {
+        final rawDecoded = jsonDecode(stored);
+        if (rawDecoded is! Map<String, dynamic>) {
+          throw const FormatException('Pending punch is not an object.');
+        }
+        decoded = rawDecoded;
+      } catch (_) {
+        await _pendingStore.clear();
+        throw const ApiException(
+          'Saved pending punch was corrupted. Please scan again.',
+        );
+      }
+
+      if (decoded['mode'] == 'scan_and_punch') {
+        final PendingScanAndPunch pendingCombined;
+        try {
+          final token = decoded['token'];
+          final idem = decoded['idem'];
+          if (token is! String ||
+              token.isEmpty ||
+              idem is! String ||
+              idem.isEmpty) {
+            throw const FormatException('Pending punch is missing fields.');
+          }
+          final lat = (decoded['lat'] as num?)?.toDouble();
+          final lng = (decoded['lng'] as num?)?.toDouble();
+          final acc = (decoded['acc'] as num?)?.toDouble();
+          if (!validCoordinates(lat, lng, acc)) {
+            throw const FormatException('Pending punch has invalid coordinates.');
+          }
+          pendingCombined = PendingScanAndPunch(
+            token: token,
+            idempotencyKey: idem,
+            lat: lat,
+            lng: lng,
+            acc: acc,
+          );
+        } catch (_) {
+          await _pendingStore.clear();
+          throw const ApiException(
+            'Saved pending punch was corrupted. Please scan again.',
+          );
+        }
+        try {
+          final combined = await _api.scanAndPunch(pendingCombined);
+          await _pendingStore.clear();
+          final clockInAt = _recordAndResolveClockIn(
+            combined.type,
+            combined.lookup,
+            combined.result,
+          );
+          return PunchOutcome(
+            lookup: combined.lookup,
+            result: combined.result,
+            clockInAt: clockInAt,
+          );
+        } on ApiException catch (e) {
+          if (e.isUncertain) {
+            throw UncertainPunch(e.message);
+          }
+          rethrow;
+        }
+      }
+
       final PendingPunch pending;
       final LookupResult lookup;
       try {
-        final decoded = jsonDecode(stored);
-        if (decoded is! Map<String, dynamic>) {
-          throw const FormatException('Pending punch is not an object.');
-        }
         final token = decoded['token'];
         final typeWire = decoded['type'];
         final idem = decoded['idem'];

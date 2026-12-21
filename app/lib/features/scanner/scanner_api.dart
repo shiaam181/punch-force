@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -140,7 +142,11 @@ class ScannerApi {
   Future<LookupResult> lookupQr(String token) async {
     final dynamic raw;
     try {
-      raw = await _client.rpc('lookup_qr', params: {'_token': token});
+      raw = await _client
+          .rpc('lookup_qr', params: {'_token': token})
+          .timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      throw const ApiException('Connection timed out. Please try again.');
     } on PostgrestException catch (e) {
       throw _asApiException(e);
     } catch (_) {
@@ -168,7 +174,14 @@ class ScannerApi {
   Future<PunchResult> recordPunch(PendingPunch pending) async {
     final dynamic raw;
     try {
-      raw = await _client.rpc('record_punch', params: pending.toWireJson());
+      raw = await _client
+          .rpc('record_punch', params: pending.toWireJson())
+          .timeout(const Duration(seconds: 15));
+    } on TimeoutException {
+      throw const ApiException(
+        'Request timed out while saving punch. Retry the same punch to confirm.',
+        isUncertain: true,
+      );
     } on PostgrestException catch (e) {
       debugPrint('record_punch failed with code: ${e.code}');
       throw _asApiException(e, treatServerErrorsAsUncertain: true);
@@ -204,6 +217,57 @@ class ScannerApi {
       );
     }
     return result;
+  }
+
+  /// Single-round-trip `scan_and_punch(_token, _lat, _lng, _acc, _idem)`.
+  /// Throws [ScanAndPunchUnavailable] when the RPC is not deployed yet so
+  /// callers can fall back seamlessly to `lookup_qr` + `record_punch`.
+  Future<ScanAndPunchResult> scanAndPunch(PendingScanAndPunch pending) async {
+    final dynamic raw;
+    try {
+      raw = await _client
+          .rpc('scan_and_punch', params: pending.toWireJson())
+          .timeout(const Duration(seconds: 15));
+    } on TimeoutException {
+      throw const ApiException(
+        'Request timed out while saving punch. Retry the same punch to confirm.',
+        isUncertain: true,
+      );
+    } on PostgrestException catch (e) {
+      if (isMissingScanAndPunchRpcError(code: e.code, message: e.message)) {
+        throw const ScanAndPunchUnavailable();
+      }
+      debugPrint('scan_and_punch failed with code: ${e.code}');
+      throw _asApiException(e, treatServerErrorsAsUncertain: true);
+    } catch (_) {
+      throw const ApiException(
+        'Connection lost during punch. Retrying with the same request.',
+        isUncertain: true,
+      );
+    }
+    if (raw is! Map<String, dynamic>) {
+      throw const ApiException(
+        'Unexpected punch response.',
+        isUncertain: true,
+      );
+    }
+    final businessError = PunchResult.businessError(raw);
+    if (businessError != null) {
+      final error = punchErrorFromCode(businessError);
+      final distance = raw['distance_m'];
+      throw PunchFailure(
+        error,
+        distanceM: distance is num ? distance.toDouble() : null,
+      );
+    }
+    final parsed = ScanAndPunchResult.fromJson(raw);
+    if (parsed == null) {
+      throw const ApiException(
+        'Unexpected punch response.',
+        isUncertain: true,
+      );
+    }
+    return parsed;
   }
 
   ApiException _asApiException(
@@ -252,6 +316,12 @@ class ScannerApi {
     }
     return const ApiException('Request failed. Please try again.');
   }
+}
+
+/// Thrown when the optional combined `scan_and_punch` RPC is not deployed
+/// on the backend yet.
+class ScanAndPunchUnavailable implements Exception {
+  const ScanAndPunchUnavailable();
 }
 
 /// A business failure from `lookup_qr` (e.g. invalid_qr, inactive_employee).

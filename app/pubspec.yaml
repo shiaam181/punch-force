@@ -1,7 +1,7 @@
 name: punch_force
 description: Separate Android/iOS QR scanner for the Punch Force attendance system (lerify.shop). Operator sign-in, camera scan, GPS, idempotent punch via lookup_qr / record_punch. No employee management, no admin, no CEO workspace — those stay on the website.
 publish_to: "none"
-version: 0.1.4+8
+version: 0.1.5+9
 
 environment:
   sdk: ^3.5.0
@@ -20,6 +20,7 @@ dependencies:
   uuid: ^4.6.0 # fresh idempotency UUID per logical punch
   flutter_animated_login: ^1.0.1
   audioplayers: ^6.1.0
+  in_app_update: ^5.0.0
 
 dev_dependencies:
   flutter_test:

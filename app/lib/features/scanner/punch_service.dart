@@ -61,15 +61,15 @@ class PunchService {
   final PendingPunchStore _pendingStore;
   final Uuid _uuid;
 
-  static const Duration bestEffortGpsTimeout = Duration(seconds: 3);
+  static const Duration bestEffortGpsTimeout = Duration(milliseconds: 1500);
   static const Duration settingsCacheTtl = Duration(minutes: 5);
   static const Duration settingsBackgroundRefreshAge = Duration(minutes: 1);
 
   bool _inFlight = false;
   bool get isBusy => _inFlight;
 
-  // Null = not yet probed, true = deployed, false = not deployed (fallback).
-  bool? _scanAndPunchAvailable;
+  // Set to false by default as the backend uses the standard lookup_qr + record_punch 2-step flow.
+  bool? _scanAndPunchAvailable = false;
 
   Set<String> _activeProjectIds = const <String>{};
   final Map<String, bool> _gpsTaggingCache = <String, bool>{};
@@ -216,6 +216,15 @@ class PunchService {
             '[PERF] scan_and_punch unavailable at ${sw.elapsedMilliseconds}ms; falling back to 2-step',
           );
           // Fall through seamlessly to lookup_qr + record_punch.
+        } on ApiException catch (e) {
+          // If scan_and_punch fails with a non-auth, non-uncertain backend
+          // error (e.g. schema/overload mismatch), fall back safely to the
+          // proven 2-step lookup_qr + record_punch RPCs.
+          if (e.isAuth || e.isUncertain) rethrow;
+          _scanAndPunchAvailable = false;
+          debugPrint(
+            '[PERF] scan_and_punch error at ${sw.elapsedMilliseconds}ms; falling back to 2-step',
+          );
         }
       }
 

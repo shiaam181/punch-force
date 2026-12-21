@@ -15,8 +15,8 @@ import '../../core/punch_logic.dart';
 /// * Location is collected only in the foreground — never in the background.
 /// * No fix is ever replaced with (0, 0) or a site coordinate.
 class LocationService {
-  static const Duration timeout = Duration(seconds: 8);
-  static const Duration bestEffortTimeout = Duration(seconds: 3);
+  static const Duration timeout = Duration(seconds: 4);
+  static const Duration bestEffortTimeout = Duration(milliseconds: 1500);
   static const Duration maxCachedAge = Duration(seconds: 30);
 
   Position? _lastFix;
@@ -95,13 +95,19 @@ class LocationService {
     }
 
     // 2. Fast OS last-known fix (~1–5 ms). For geofenced sites only reuse it
-    // if accuracy is already reasonable (<= 100 m).
+    // if accuracy is already reasonable (<= 100 m). Never overwrite a fresh
+    // high-accuracy cached fix with a coarse best-effort fix.
     try {
       final lastKnown = await Geolocator.getLastKnownPosition();
       if (_isFresh(lastKnown) &&
           (bestEffort || (lastKnown!.accuracy <= 100))) {
-        _lastFix = lastKnown;
-        _lastFixHighAccuracy = !bestEffort;
+        final shouldCache = !_isFresh(_lastFix) ||
+            !_lastFixHighAccuracy ||
+            lastKnown!.accuracy <= 100;
+        if (shouldCache) {
+          _lastFix = lastKnown;
+          _lastFixHighAccuracy = !bestEffort && lastKnown!.accuracy <= 100;
+        }
         return lastKnown;
       }
     } catch (_) {

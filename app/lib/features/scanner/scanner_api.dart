@@ -284,10 +284,12 @@ class ScannerApi {
     }
     if (message.contains('not authorized') ||
         message.contains('not_authorized') ||
+        message.contains('jwt') ||
         code == '401' ||
         code == '403' ||
         code == '42501' ||
-        code == 'PGRST301') {
+        code == 'PGRST301' ||
+        code == 'PGRST303') {
       return const ApiException(
         'Not authorized. Your session may have expired or scanner access changed.',
         isAuth: true,
@@ -313,6 +315,9 @@ class ScannerApi {
           isUncertain: true,
         );
       }
+    }
+    if (code.isNotEmpty) {
+      return ApiException('Request failed ($code). Please try again.');
     }
     return const ApiException('Request failed. Please try again.');
   }

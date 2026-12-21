@@ -393,17 +393,20 @@ class PendingScanAndPunch {
       };
 }
 
-/// Returns true when the backend error indicates `scan_and_punch` has not
-/// been deployed yet (so the app can fall back cleanly to `lookup_qr` +
+/// Returns true when the backend error indicates `scan_and_punch` is missing
+/// or overloaded/ambiguous (so the app can fall back cleanly to `lookup_qr` +
 /// `record_punch`).
 bool isMissingScanAndPunchRpcError({String? code, String? message}) {
   final normalizedCode = (code ?? '').trim().toUpperCase();
-  if (normalizedCode == 'PGRST202' || normalizedCode == '42883') {
+  if (normalizedCode == 'PGRST202' ||
+      normalizedCode == 'PGRST203' ||
+      normalizedCode == '42883') {
     return true;
   }
   final normalizedMessage = (message ?? '').toLowerCase();
   return normalizedMessage.contains('scan_and_punch') &&
       (normalizedMessage.contains('could not find') ||
+          normalizedMessage.contains('could not choose') ||
           normalizedMessage.contains('does not exist') ||
           normalizedMessage.contains('not found'));
 }

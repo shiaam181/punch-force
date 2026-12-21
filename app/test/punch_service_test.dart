@@ -230,6 +230,27 @@ void main() {
     );
   });
 
+  test('scan_and_punch non-auth/non-uncertain ApiException (e.g. PGRST203) falls back to 2-step', () async {
+    api.nextCombinedError = const ApiException('Request failed (PGRST203).');
+    api.nextLookup = const LookupResult(
+      employeeId: 'e9',
+      employeeCode: 'DYA-009',
+      fullName: 'Fallback User',
+      state: 'not_clocked_in',
+      gpsPolicy: 'off',
+    );
+    api.nextRecord = PunchResult(
+      eventId: 'ev-fb',
+      occurredAt: DateTime.utc(2026, 12, 21, 13, 0),
+    );
+
+    final out = await service.punch('EMP1:fb');
+    expect(api.scanAndPunchCalls, 1);
+    expect(api.lookupCalls, 1);
+    expect(api.recordCalls, 1);
+    expect(out.lookup.fullName, 'Fallback User');
+  });
+
   test('offline scan_and_punch throws UncertainPunch and retries exact same _idem', () async {
     api.nextCombinedError = const ApiException('offline', isUncertain: true);
 

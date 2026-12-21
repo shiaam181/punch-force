@@ -348,12 +348,19 @@ void main() {
       });
     });
 
-    test('isMissingScanAndPunchRpcError detects missing RPC codes', () {
+    test('isMissingScanAndPunchRpcError detects missing/overloaded RPC codes', () {
       expect(isMissingScanAndPunchRpcError(code: 'PGRST202'), isTrue);
+      expect(isMissingScanAndPunchRpcError(code: 'PGRST203'), isTrue);
       expect(isMissingScanAndPunchRpcError(code: '42883'), isTrue);
       expect(
         isMissingScanAndPunchRpcError(
           message: 'Could not find the function public.scan_and_punch in schema cache',
+        ),
+        isTrue,
+      );
+      expect(
+        isMissingScanAndPunchRpcError(
+          message: 'Could not choose the best candidate function between: public.scan_and_punch',
         ),
         isTrue,
       );
